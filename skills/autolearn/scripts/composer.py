@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from pathlib import Path
 
 import registry
-from registry import MemoryRegistry
+from registry import MemoryRegistry, escape_markdown_line
 
 DEFAULT_CONFIG = {"context_budget_chars": 3000}
 
@@ -67,7 +68,7 @@ def compose(registry_obj: MemoryRegistry, ctx_tokens: set[str],
     chosen: list[dict] = list(pinned)  # MI-CMP-003: pinned first, always
 
     def entry_len(text: str) -> int:
-        return len(f"- {text}\n")
+        return len(f"- {escape_markdown_line(text)}\n")
 
     for rec in others:
         cost = entry_len(rec.get("text", ""))
@@ -78,7 +79,7 @@ def compose(registry_obj: MemoryRegistry, ctx_tokens: set[str],
 
     out = HEADER
     for rec in chosen:  # pinned then ranked
-        out += f"- {rec.get('text', '')}\n"
+        out += f"- {escape_markdown_line(rec.get('text', ''))}\n"
     return out
 
 
@@ -94,9 +95,23 @@ def cmd_compose(args):
 
     md = compose(reg, ctx_tokens)
     out_path = persona_dir / "memory.context.md"
-    tmp = out_path.with_suffix(out_path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(md, encoding="utf-8")
-    os.replace(tmp, out_path)
+    fd, tmp = tempfile.mkstemp(dir=str(persona_dir), prefix=".ctx-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(md)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, out_path)
+        try:
+            os.chmod(out_path, 0o600)
+        except OSError:
+            pass  # windows / fs without POSIX modes
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
     n_entries = max(0, md.count("\n- "))
     print(f"Wrote {out_path} ({n_entries} entries, {len(md)} chars)")

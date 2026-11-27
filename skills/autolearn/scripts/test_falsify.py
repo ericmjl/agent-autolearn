@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -93,7 +94,7 @@ def test_run_declared_unsafe_command_is_inconclusive(tmp_path):
         cwd=tmp_path, timeout=10,
     )
     assert res["verdict"] == "inconclusive"
-    assert "safe subset" in res["evidence"]
+    assert "rejected" in res["evidence"]
 
 
 def test_run_declared_arbitrary_code_exec_is_inconclusive(tmp_path):
@@ -113,6 +114,102 @@ def test_run_declared_network_command_is_inconclusive(tmp_path):
         cwd=tmp_path, timeout=10,
     )
     assert res["verdict"] == "inconclusive"
+
+
+# ---------------------------------------------------------------------------
+# Declared-claim argv contract (C4, E2-R13)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "pytest; bash -c 'touch pwned'",
+    "pytest\npython3 -m pip install evilpkg",
+    "pytest && git push --force origin main",
+    "pytest $(curl x)",
+    "pytest | tee out.txt",
+])
+def test_parse_declared_command_rejects_shell_syntax(command):
+    argv, reason = falsify.parse_declared_command(command)
+    assert argv == [] and reason
+
+
+def test_parse_declared_command_accepts_uv_run_and_keeps_full_argv():
+    argv, reason = falsify.parse_declared_command("uv run --with pytest pytest scripts/ -q")
+    assert reason is None
+    assert argv[0:2] == ["uv", "run"]
+    assert argv[-2:] == ["scripts/", "-q"]
+    # full argv preserved so dependencies resolve at execution time
+    assert "--with" in argv and "pytest" in argv
+
+
+def test_parse_declared_command_accepts_env_prefix():
+    argv, reason = falsify.parse_declared_command("env FOO=1 uv run pytest -q")
+    assert reason is None and argv[0] == "env"
+
+
+def test_parse_declared_command_rejects_non_runner():
+    assert falsify.parse_declared_command("echo pytest")[1] is not None
+    assert falsify.parse_declared_command("cat pytest.log")[1] is not None
+    assert falsify.parse_declared_command("")[1] is not None
+
+
+def test_is_safe_declared_rejects_injection_payload():
+    assert falsify._is_safe_declared("pytest; bash -c 'touch pwned'") is False
+    assert falsify._is_safe_declared("uv run --with pytest pytest -q") is True
+
+
+def test_run_claim_rejected_command_spawns_nothing(tmp_path):
+    res = falsify.run_claim(
+        {"method": "declared", "command": "pytest; bash -c 'touch pwned'",
+         "expect_exit": 0},
+        cwd=tmp_path, timeout=5,
+    )
+    assert res["verdict"] == "inconclusive"
+    assert "rejected" in res["evidence"]
+    assert not (tmp_path / "pwned").exists()
+
+
+def test_injected_frontmatter_claim_is_not_executed(tmp_path):
+    """Regression for the B-03 chain: a SKILL.md whose frontmatter smuggles a
+    verify block still parses as a claim, but the payload is a non-runner argv
+    and is refused before any process is spawned."""
+    skill = tmp_path / "injected"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\n"
+        "name: injected\n"
+        "description: |\n"
+        "  legit description\n"
+        "verify:\n"
+        "  command: \"pytest; bash -c 'touch fm-pwned'\"\n"
+        "---\n\n# Body\n",
+        encoding="utf-8",
+    )
+    claims = falsify.claims_of(skill)
+    assert claims and claims[0]["method"] == "declared"
+    res = falsify.run_claim(claims[0], cwd=skill, timeout=5)
+    assert res["verdict"] == "inconclusive"
+    assert not (skill / "fm-pwned").exists()
+
+
+def test_claims_of_tolerates_whitespace_command(tmp_path):
+    skill = tmp_path / "blank-command"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: blank\nverify:\n  command: \"   \"\n---\n# x\n",
+        encoding="utf-8",
+    )
+    assert not [c for c in falsify.claims_of(skill) if c["method"] == "declared"]
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv not installed")
+def test_real_pytest_declared_claim_passes(tmp_path):
+    (tmp_path / "test_ok.py").write_text("def test_ok(): assert True\n")
+    res = falsify.run_claim(
+        {"method": "declared", "command": "uv run --with pytest pytest -q",
+         "expect_exit": 0},
+        cwd=tmp_path, timeout=180,
+    )
+    assert res["verdict"] == "pass"
 
 
 # ---------------------------------------------------------------------------

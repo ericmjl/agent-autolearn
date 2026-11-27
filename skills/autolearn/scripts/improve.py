@@ -139,6 +139,63 @@ def _slugify(text: str) -> str:
     return text[:80].rstrip("-")
 
 
+RULE_MAX_LEN = 500
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+_C0_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u2060\ufeff]")
+_WS_RE = re.compile(r"[ \n\t\xa0\u2028\u2029]+")
+_ORDERED_RE = re.compile(r"^\d+[.)]\s")
+
+
+def sanitize_rule(text: str) -> str:
+    """C13: one literal, safe bullet line (never a heading/list/fence).
+
+    Strips ANSI/C0 controls, collapses all whitespace/newlines to single
+    spaces, caps at 500 chars, and backslash-escapes a leading markdown marker.
+    """
+    value = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    value = _ANSI_RE.sub("", value)
+    value = _C0_RE.sub("", value)
+    value = _WS_RE.sub(" ", value).strip()
+    needs_escape = value.startswith(("#", ">", "-", "+", "*")) or bool(
+        _ORDERED_RE.match(value)
+    )
+    value = value[: RULE_MAX_LEN - (1 if needs_escape else 0)].rstrip()
+    return ("\\" + value) if needs_escape else value
+
+
+def _allowed_escalation_roots() -> list[Path]:
+    roots = [Path.cwd().resolve()]
+    home = Path(os.environ.get("AUTOLEARN_HOME", Path.home() / ".autolearn"))
+    try:
+        roots.append(home.resolve())
+    except OSError:
+        pass
+    return roots
+
+
+def resolve_escalation_target(raw: str | None) -> Path:
+    """C13: validate the explicit AGENTS.md path for ``escalate --apply``.
+
+    Must be absolute, contain no ``..``, and resolve inside the project (cwd)
+    or the autolearn store. Anything else raises ``SystemExit`` — agent-driven
+    writes to arbitrary/global AGENTS.md are impossible by construction.
+    """
+    if not raw:
+        raise SystemExit("escalate --apply requires --target <absolute AGENTS.md path>")
+    raw_path = Path(raw).expanduser()
+    if not raw_path.is_absolute():
+        raise SystemExit(f"escalate --target must be an absolute path, got {raw!r}")
+    if ".." in raw_path.parts:
+        raise SystemExit("escalate --target must not contain '..'")
+    resolved = raw_path.resolve()
+    roots = _allowed_escalation_roots()
+    if not any(resolved.is_relative_to(root) for root in roots):
+        allowed = ", ".join(str(r) for r in roots)
+        raise SystemExit(f"escalate --target must be under one of: {allowed}")
+    return resolved
+
+
 def _rule_id(rule_text: str) -> str:
     return _slugify(rule_text)
 
@@ -174,23 +231,25 @@ def _agents_md_path(scope: str) -> Path:
     return Path(os.environ.get("AGENT_PROJECT_AGENTS_MD", "AGENTS.md"))
 
 
-def _apply_to_agents_md(rule_text: str, domain: str, scope: str) -> str | None:
+def _apply_to_agents_md(rule_text: str, domain: str, scope: str,
+                        target: Path | None = None) -> str | None:
     """Patch an AGENTS.md file by inserting the rule under the right section.
 
-    Returns the file path written, or None if the rule was a duplicate.
-    Creates the file with a header if it doesn't exist.
+    ``target`` (C13 explicit, already validated) wins over the scope-based
+    default path. Returns the file path written, or None if the rule was a
+    duplicate. Creates the file with a header if it doesn't exist.
     """
-    path = _agents_md_path(scope)
+    path = Path(target) if target is not None else _agents_md_path(scope)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     content = ""
     if path.exists():
-        content = path.read_text()
+        content = path.read_text(encoding="utf-8")
 
-    rule_line = f"- {rule_text}"
+    rule_line = f"- {sanitize_rule(rule_text)}"
 
-    # Duplicate check: skip if rule text already present
-    if rule_text in content:
+    # Duplicate check: skip if the rendered rule already present
+    if rule_line in content:
         return None
 
     section = DOMAIN_TO_SECTION.get(domain, "Agent Rules")
@@ -200,7 +259,7 @@ def _apply_to_agents_md(rule_text: str, domain: str, scope: str) -> str | None:
         # Create new file with header + section + rule
         title = "# Global OpenCode Rules" if scope == "global" else "# Project Agent Rules"
         content = f"{title}\n\n{header}\n\n{rule_line}\n"
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
         return str(path)
 
     if header not in content:
@@ -208,7 +267,7 @@ def _apply_to_agents_md(rule_text: str, domain: str, scope: str) -> str | None:
         if not content.endswith("\n"):
             content += "\n"
         content += f"\n{header}\n\n{rule_line}\n"
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
         return str(path)
 
     # Insert rule under existing section — find section end
@@ -230,7 +289,7 @@ def _apply_to_agents_md(rule_text: str, domain: str, scope: str) -> str | None:
         insert_idx -= 1
 
     lines.insert(insert_idx, rule_line)
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
     return str(path)
 
 
@@ -395,6 +454,15 @@ def cmd_due(args):
 
 @_with_lock
 def cmd_escalate(args):
+    dry = args.dry_run
+    apply = getattr(args, "apply", False)
+    # C13: --apply must name an explicit, validated target file before anything
+    # is written. Refusal happens here, so no AGENTS.md is touched.
+    target_file = (
+        resolve_escalation_target(getattr(args, "target", None))
+        if (apply and not dry) else None
+    )
+
     data = _read_yaml()
     taxonomy = data.get("domain_taxonomy", DEFAULT_DOMAIN_TAXONOMONY)
     rules = data.get("rules", [])
@@ -428,9 +496,8 @@ def cmd_escalate(args):
         print("No rules to escalate.")
         return
 
-    dry = args.dry_run
-    apply = getattr(args, "apply", False)
     today = date.today().isoformat()
+    wrote_any = False
 
     for r, target, projects in actions:
         print(f"RULE: {r['rule']}")
@@ -438,19 +505,28 @@ def cmd_escalate(args):
         print(f"  PROJECTS: {', '.join(projects)}")
 
         if apply and not dry:
-            written = _apply_to_agents_md(r["rule"], r.get("domain", "unknown"), target)
-            if written:
-                if not r.get("written_to"):
-                    r["written_to"] = []
-                r["written_to"].append({"path": written, "date": today})
-                r["escalation"] = target
-                r["escalated_at"] = today
-                print(f"  → WROTE to {written}")
+            if target == "global":
+                # C13: global AGENTS.md is outside both allowed roots.
+                print("  → SKIPPED: global AGENTS.md writes must be done manually "
+                      "(outside the allowed roots)")
             else:
-                print(f"  → SKIPPED (duplicate in target file)")
+                written = _apply_to_agents_md(
+                    r["rule"], r.get("domain", "unknown"), target,
+                    target=target_file,
+                )
+                if written:
+                    wrote_any = True
+                    if not r.get("written_to"):
+                        r["written_to"] = []
+                    r["written_to"].append({"path": written, "date": today})
+                    r["escalation"] = target
+                    r["escalated_at"] = today
+                    print(f"  → WROTE to {written}")
+                else:
+                    print(f"  → SKIPPED (duplicate in target file)")
         else:
             print(f"  SUGGESTED AGENTS.md ADDITION:")
-            print(f"    - {r['rule']}")
+            print(f"    - {sanitize_rule(r['rule'])}")
         print()
 
         if not dry and not apply:
@@ -460,7 +536,11 @@ def cmd_escalate(args):
     if not dry:
         _write_yaml(data)
         if apply:
-            print("Rules applied to AGENTS.md and recorded.")
+            if wrote_any:
+                print("Rules applied to AGENTS.md and recorded.")
+            else:
+                print("No rules written to AGENTS.md (global targets must be "
+                      "done manually).")
         else:
             print("Escalation status recorded. Run `confirm` after writing to AGENTS.md.")
 
@@ -678,6 +758,10 @@ def main():
     esc = sub.add_parser("escalate", help="Mark rules for escalation")
     esc.add_argument("--dry-run", action="store_true", help="Show without writing")
     esc.add_argument("--apply", action="store_true", help="Write rules to AGENTS.md files")
+    esc.add_argument(
+        "--target",
+        help="absolute AGENTS.md path (required with --apply)",
+    )
 
     conf = sub.add_parser("confirm", help="Confirm a rule was written to AGENTS.md")
     conf.add_argument("rule_id", help="Rule ID to confirm")

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -31,23 +32,120 @@ DEFAULT_CONFIG = {
     "outcomes_index_batch": 5000,
 }
 
-# Test-runner cues used by gt_strength classification (CP-OUT-003).
-TEST_RUNNERS = (
-    "pytest", "tox", "nox", "unittest", "npm test", "npm run test",
-    "yarn test", "pnpm test", "vitest", "jest", "mocha",
-    "go test", "cargo test", "rake test", "mix test", "dotnet test",
-    "gradle test", "mvn test", "pixi run test",
-)
+# --- Single source of truth for "is this a test runner?" (C4 / CP-OUT-003) ----
+# Plain first-token runners.
+PLAIN_RUNNERS = frozenset({
+    "pytest", "py.test", "tox", "nox", "unittest", "vitest", "jest", "mocha",
+    "rake", "mix",
+})
+# Runners that require a `test` / `-m` second token.
+MULTI_SUBCOMMAND_RUNNERS = frozenset({"go", "cargo", "dotnet", "mvn", "gradle"})
+# Package managers that require `test` or `run test`.
+NPM_RUNNERS = frozenset({"npm", "yarn", "pnpm"})
+PYTHON_MODULES = frozenset({"pytest", "unittest"})
+RUNNER_COMMANDS = tuple(sorted(
+    PLAIN_RUNNERS | MULTI_SUBCOMMAND_RUNNERS | NPM_RUNNERS | {"pixi", "python"}
+))
+# Kept for backwards compatibility (falsify re-exports it).
+TEST_RUNNERS = RUNNER_COMMANDS
 # Commands permitted for a *declared* falsification claim (CP-FAL-003). A
 # declared claim must be a test-runner invocation; arbitrary code execution
 # (`python -c`, `os.system`, network, destructive verbs) is refused and the
 # claim comes back inconclusive rather than executed.
-SAFE_DECLARED_TOKENS = TEST_RUNNERS
+SAFE_DECLARED_TOKENS = RUNNER_COMMANDS
 SAFE_DECLARED_DENY = re.compile(
     r"\b(rm|sudo|curl|wget|nc|ssh|scp|dd|mkfs|chmod\s|[>]&1|"
     r"os\.system|subprocess|eval\(|exec\(|__import__|urllib|requests|socket|"
     r"python[0-9.]*\s+-c)\b"
 )
+
+# Wrappers stripped before the runner check: (prefix tokens). Each may be
+# followed by flags; value-taking flags consume one operand.
+WRAPPER_PREFIXES = (
+    ("uv", "run"),
+    ("poetry", "run"),
+    ("bun", "x"),
+    ("pnpm", "exec"),
+)
+SINGLE_WRAPPERS = frozenset({"npx"})
+WRAPPER_VALUE_FLAGS = frozenset({
+    "--with", "-w", "--python", "-p", "--index", "--index-url",
+    "--extra-index-url", "--find-links", "-f", "--env-file", "--project",
+    "--directory", "--package", "--cache-dir",
+})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _skip_flags(argv: list[str], i: int) -> int:
+    while i < len(argv) and argv[i].startswith("-"):
+        if argv[i] in WRAPPER_VALUE_FLAGS and i + 1 < len(argv):
+            i += 2
+        else:
+            i += 1
+    return i
+
+
+def strip_command_wrappers(cmd: str) -> list[str]:
+    """Drop `env VAR=VAL`, `uv run …`, `npx …`, `poetry run …`, etc.
+
+    Returns the effective argv (the part that names the actual command), or
+    ``[]`` when the string cannot be tokenized. Note: bare `pnpm`/`pixi` stay
+    in place because they are runners themselves (`pnpm test`, `pixi run test`).
+    """
+    try:
+        argv = shlex.split(cmd, posix=True)
+    except ValueError:
+        return []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "env":
+            i += 1
+            while i < len(argv) and _ENV_ASSIGN_RE.match(argv[i]):
+                i += 1
+            continue
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        pair = next((p for p in WRAPPER_PREFIXES
+                     if tok == p[0] and i + 1 < len(argv) and argv[i + 1] == p[1]),
+                    None)
+        if pair is not None:
+            i = _skip_flags(argv, i + len(pair))
+            continue
+        if tok in SINGLE_WRAPPERS:
+            i = _skip_flags(argv, i + 1)
+            continue
+        break
+    return argv[i:]
+
+
+def _basename(tok: str) -> str:
+    return tok.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def runner_ok(argv: list[str]) -> bool:
+    """C4 allowlist: is the effective argv a test-runner invocation?"""
+    if not argv:
+        return False
+    first = _basename(argv[0])
+    if first in PLAIN_RUNNERS:
+        return True
+    if re.fullmatch(r"python[0-9.]*", first):
+        return len(argv) >= 3 and argv[1] == "-m" and argv[2] in PYTHON_MODULES
+    if first in MULTI_SUBCOMMAND_RUNNERS:
+        return len(argv) >= 2 and argv[1] in ("test", "-m")
+    if first in NPM_RUNNERS:
+        rest = argv[1:]
+        if rest and rest[0].startswith("test"):
+            return True  # npm test, yarn test:ci, pnpm test:watch
+        return len(rest) >= 2 and rest[0] == "run" and rest[1].startswith("test")
+    if first == "pixi":
+        rest = argv[1:]
+        if rest[:1] == ["run"]:
+            return "test" in rest[1:]
+        return False
+    return False
 
 
 def _json(s: str | None) -> dict:
@@ -68,13 +166,16 @@ def _peek(s: str | None, n: int = OUTPUT_PEEK_CHARS) -> str:
 def is_test_command(tool: str, input_json: dict, output_peek: str) -> bool:
     """Heuristic: does this tool call invoke a test runner?
 
-    Checks the *command* only (not output) so a non-test command whose output
-    happens to mention a runner is not misclassified.
+    Checks the *effective first token* of the command (after stripping
+    `env`/`uv run`/`npx`/… wrappers and leading VAR=VAL assignments), never
+    the output, so `echo pytest` or `cat pytest.log` do not count.
     """
     if tool != "bash":
         return False
-    cmd = input_json.get("command") if isinstance(input_json.get("command"), str) else ""
-    return any(t in cmd for t in TEST_RUNNERS)
+    cmd = input_json.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return False
+    return runner_ok(strip_command_wrappers(cmd))
 
 
 def exit_code_of(tool: str, status: str, input_json: dict, output_peek: str,

@@ -17,15 +17,40 @@ import json
 import os
 import re
 import hashlib
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
+from typing import Iterator
 
 from slugify import slugify as python_slugify
 
 # @spec MI-REG-001
 REGISTRY_FILE = "memories.jsonl"
+CORRUPT_FILE = "memories.jsonl.corrupt"
 LEGACY_MARKER = ".registry_migrated"  # idempotency marker for migrate_from_legacy
 ID_MAX_LEN = 60
+TEXT_MAX_LEN = 500  # C1 cap
+LOCK_NAME = ".memories.lock"
+# Must exceed LOCK_STALE_S so stale reclaim always happens before a waiter
+# gives up; a timeout is a hard error, never an unlocked write.
+LOCK_TIMEOUT_S = 75.0
+LOCK_STALE_S = 60.0
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+# C1: ANSI CSI/OSC escapes, then every remaining C0 control except \n and \t,
+# plus zero-width/invisible format characters that can smuggle layout.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+_C0_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u2060\ufeff]")
+# C1: space, newline, tab, NBSP and Unicode line/paragraph separators collapse
+# to one ASCII space.
+_WS_RE = re.compile(r"[ \n\t\xa0\u2028\u2029]+")
+# C2: a leading ordered-list marker ("1. " / "1) ").
+_ORDERED_MARKER_RE = re.compile(r"^\d+[.)]\s")
+_FENCE_RE = re.compile(r"`{3,}")
 
 # Minimal English stopword set — no external dependency for topic extraction.
 STOPWORDS = {
@@ -45,12 +70,143 @@ STOPWORDS = {
 # Helpers
 # ---------------------------------------------------------------------------
 
+# @spec MI-REG-002 (C1)
+def normalize_text(text: str, max_len: int = TEXT_MAX_LEN) -> str:
+    """C1: one safe line — no ANSI/control chars, collapsed whitespace, capped.
+
+    Idempotent: ``normalize_text(normalize_text(x)) == normalize_text(x)``.
+    Empty input (or input that normalizes to nothing) stays ``""``.
+    """
+    value = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    value = _ANSI_RE.sub("", value)
+    value = _C0_RE.sub("", value)
+    value = _WS_RE.sub(" ", value).strip()
+    return value[:max_len].rstrip()
+
+
+# @spec MI-REG-003 (C2)
+def escape_markdown_line(text: str) -> str:
+    """Render markdown-hostile text as a single literal line (never a heading,
+    quote, list item, or code fence)."""
+    value = normalize_text(text)
+    if value.startswith(("#", ">", "-", "+", "*")) or _ORDERED_MARKER_RE.match(value):
+        value = "\\" + value
+    value = _FENCE_RE.sub(lambda m: " ".join(m.group(0)), value)
+    return value[:TEXT_MAX_LEN]
+
+
 # @spec MI-REG-003
 def slugify_text(text: str) -> str:
     """Stable id slug for a memory text (python-slugify, truncated)."""
-    slug = python_slugify(text.lower().strip())
+    slug = python_slugify(normalize_text(text).lower().strip())
     slug = slug[:ID_MAX_LEN].rstrip("-")
     return slug or "memory"
+
+
+# ---------------------------------------------------------------------------
+# Durable write primitives (C10)
+# ---------------------------------------------------------------------------
+
+_HELD_LOCKS: dict[str, tuple[int, int]] = {}  # path -> (owning thread, depth)
+_HELD_GUARD = threading.Lock()
+
+
+@contextmanager
+def _dir_lock(persona_dir: Path, name: str = LOCK_NAME) -> Iterator[None]:
+    """Directory lock with a deadline and stale reclaim (no third-party dep).
+
+    Reentrant for the owning thread so a nested ``load()`` →
+    ``migrate_from_legacy()`` call cannot deadlock on its own lock.
+    """
+    persona_dir = Path(persona_dir)
+    lock = persona_dir / name
+    key = str(lock)
+    tid = threading.get_ident()
+    with _HELD_GUARD:
+        held = _HELD_LOCKS.get(key)
+        if held is not None and held[0] == tid:
+            _HELD_LOCKS[key] = (tid, held[1] + 1)
+            reentrant = True
+        else:
+            reentrant = False
+    if reentrant:
+        try:
+            yield
+        finally:
+            with _HELD_GUARD:
+                owner, depth = _HELD_LOCKS[key]
+                if depth <= 1:
+                    del _HELD_LOCKS[key]
+                else:
+                    _HELD_LOCKS[key] = (owner, depth - 1)
+        return
+
+    deadline = time.monotonic() + LOCK_TIMEOUT_S
+    acquired = False
+    while True:
+        try:
+            os.mkdir(lock)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock.stat().st_mtime
+            except OSError:
+                age = 0.0
+            if age > LOCK_STALE_S:
+                try:
+                    os.rmdir(lock)  # stale: owner crashed between mkdir/rmdir
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                # Never fall through to an unlocked write: a lost update is
+                # worse than a failed mutation.
+                raise TimeoutError(
+                    f"could not acquire memory lock {lock} within "
+                    f"{LOCK_TIMEOUT_S:g}s (stale threshold {LOCK_STALE_S:g}s)"
+                )
+            time.sleep(0.005)
+    if acquired:
+        with _HELD_GUARD:
+            _HELD_LOCKS[key] = (tid, 1)
+    try:
+        yield
+    finally:
+        if acquired:
+            with _HELD_GUARD:
+                _HELD_LOCKS.pop(key, None)
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass
+
+
+def _atomic_write(path: Path, data: str) -> None:
+    """Temp file in the target dir → write → fsync → replace → 0600 (C10)."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                               prefix=f".{path.name}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, FILE_MODE)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _records_to_jsonl(records: list[dict]) -> str:
+    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
 
 
 def tokenize(text: str) -> list[str]:
@@ -120,18 +276,20 @@ def new_record(
     topics: list[str] | None = None,
     created_at: str | None = None,
     reinforcements: list[str] | None = None,
+    record_id: str | None = None,
 ) -> dict:
+    normalized = normalize_text(text)
     created = created_at or today()
     reinf = list(reinforcements or [])
     return {
-        "id": slugify_text(text),
-        "text": text.strip(),
+        "id": record_id if record_id is not None else slugify_text(normalized),
+        "text": normalized,
         "type": type_,
         "created_at": created,
         "reinforcements": reinf,
         "last_reinforced": reinf[-1] if reinf else created,
         "pinned": bool(pinned),
-        "topics": topics if topics is not None else extract_topics(text),
+        "topics": topics if topics is not None else extract_topics(normalized),
         "status": "active",
         "evicted_at": None,
         "retention_score": None,
@@ -154,12 +312,21 @@ class MemoryRegistry:
     def __init__(self, persona_dir: Path):
         self.persona_dir = Path(persona_dir)
         self.path = self.persona_dir / REGISTRY_FILE
+        self.corrupt_path = self.persona_dir / CORRUPT_FILE
         self.persona_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.persona_dir, DIR_MODE)
+        except OSError:
+            pass  # windows / fs without POSIX modes
 
     # -- loading -----------------------------------------------------------
     # @spec MI-REG-005, MI-REG-017
     def load(self) -> list[dict]:
-        """All records (active + evicted). Triggers lazy migration if absent."""
+        """All records (active + evicted). Triggers lazy migration if absent.
+
+        Unparsable lines are quarantined to ``memories.jsonl.corrupt`` so the
+        next full rewrite cannot drop them silently (B-09).
+        """
         if not self.path.exists():
             migrate_from_legacy(self.persona_dir)
         if not self.path.exists():
@@ -167,14 +334,35 @@ class MemoryRegistry:
         records: list[dict] = []
         with self.path.open("r", encoding="utf-8") as fh:
             for lineno, line in enumerate(fh, 1):
-                line = line.strip()
-                if not line:
+                raw = line.rstrip("\n")
+                if not raw.strip():
                     continue
                 try:
-                    records.append(json.loads(line))
+                    records.append(json.loads(raw))
                 except json.JSONDecodeError:
-                    debug_log(self.persona_dir, f"skipping corrupt line {lineno}")
+                    self._quarantine(raw)
+                    debug_log(self.persona_dir, f"quarantined corrupt line {lineno}")
         return records
+
+    def _quarantine(self, line: str) -> None:
+        # Repeated read-only loads must not grow .corrupt on every compose
+        # tick: skip a line that is already quarantined.
+        if self.corrupt_path.exists():
+            try:
+                if line in self.corrupt_path.read_text(
+                        encoding="utf-8", errors="replace").splitlines():
+                    return
+            except OSError:
+                pass
+        try:
+            fd = os.open(self.corrupt_path,
+                         os.O_CREAT | os.O_APPEND | os.O_WRONLY, FILE_MODE)
+            try:
+                os.write(fd, (line + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError:
+            debug_log(self.persona_dir, "could not quarantine corrupt line")
 
     def load_active(self) -> list[dict]:
         return [r for r in self.load() if r.get("status") == "active"]
@@ -187,9 +375,23 @@ class MemoryRegistry:
         return None
 
     def find_by_text(self, text: str) -> dict | None:
-        target = slugify_text(text)
-        for r in self.load():
+        """Find the record whose id slug (or collision-suffixed id) matches.
+
+        Returns a slug match even when its text differs (the caller
+        disambiguates collisions); falls back to normalized-text equality so
+        collision-suffixed ids stay findable.
+        """
+        return self._find_in(self.load(), text)
+
+    @staticmethod
+    def _find_in(records: list[dict], text: str) -> dict | None:
+        normalized = normalize_text(text)
+        target = slugify_text(normalized)
+        for r in records:
             if r.get("id") == target:
+                return r
+        for r in records:
+            if normalize_text(r.get("text", "")) == normalized:
                 return r
         return None
 
@@ -197,51 +399,74 @@ class MemoryRegistry:
     # @spec MI-REG-006
     def add(self, text: str, type: str = "memory", pinned: bool = False,
             topics: list[str] | None = None) -> dict:
-        existing = self.find_by_text(text)
-        if existing is not None:
-            return existing
-        rec = new_record(text, type, pinned=pinned, topics=topics)
-        records = self.load()
-        records.append(rec)
-        self.save(records)
-        return rec
+        self.load()  # materialize / migrate outside the mutation lock
+        normalized = normalize_text(text)
+        with _dir_lock(self.persona_dir):
+            records = self.load()
+            existing = self._find_in(records, normalized)
+            if existing is not None and \
+                    normalize_text(existing.get("text", "")) == normalized:
+                return existing
+            rec_id = None
+            if existing is not None:
+                # Same 60-char slug, different text: suffix a content hash so
+                # neither memory is silently overwritten (B-09/B-16 style).
+                slug = slugify_text(normalized)
+                digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+                rec_id = f"{slug}-{digest[:8]}"
+                clash = next((r for r in records if r.get("id") == rec_id), None)
+                if clash is not None:
+                    if normalize_text(clash.get("text", "")) == normalized:
+                        return clash  # same text re-added: idempotent
+                    rec_id = f"{slug}-{digest[:16]}"
+            rec = new_record(normalized, type, pinned=pinned, topics=topics,
+                             record_id=rec_id)
+            records.append(rec)
+            self._write(records)
+            return rec
 
     # @spec MI-REG-007
     def reinforce(self, id: str, when: str | None = None) -> dict | None:
-        records = self.load()
-        rec = next((r for r in records if r.get("id") == id), None)
-        if rec is None:
-            return None
-        when = when or today()
-        reinf = rec.setdefault("reinforcements", [])
-        if not reinf or reinf[-1] != when:
-            reinf.append(when)
-        rec["last_reinforced"] = reinf[-1]
-        if rec.get("status") == "evicted":  # a lesson came back
-            rec["status"] = "active"
-            rec["evicted_at"] = None
-        self.save(records)
-        return rec
+        self.load()
+        with _dir_lock(self.persona_dir):
+            records = self.load()
+            rec = next((r for r in records if r.get("id") == id), None)
+            if rec is None:
+                return None
+            when = when or today()
+            reinf = rec.setdefault("reinforcements", [])
+            if not reinf or reinf[-1] != when:
+                reinf.append(when)
+            rec["last_reinforced"] = reinf[-1]
+            if rec.get("status") == "evicted":  # a lesson came back
+                rec["status"] = "active"
+                rec["evicted_at"] = None
+            self._write(records)
+            return rec
 
     # @spec MI-REG-008
     def update(self, record: dict) -> None:
-        records = self.load()
-        for i, r in enumerate(records):
-            if r.get("id") == record.get("id"):
-                records[i] = record
-                self.save(records)
-                return
-        # not found: treat as add
-        records.append(record)
-        self.save(records)
+        self.load()
+        with _dir_lock(self.persona_dir):
+            records = self.load()
+            for i, r in enumerate(records):
+                if r.get("id") == record.get("id"):
+                    records[i] = record
+                    self._write(records)
+                    return
+            # not found: treat as add
+            records.append(record)
+            self._write(records)
 
     def remove(self, id: str) -> bool:
-        records = self.load()
-        new = [r for r in records if r.get("id") != id]
-        if len(new) == len(records):
-            return False
-        self.save(new)
-        return True
+        self.load()
+        with _dir_lock(self.persona_dir):
+            records = self.load()
+            new = [r for r in records if r.get("id") != id]
+            if len(new) == len(records):
+                return False
+            self._write(new)
+            return True
 
     def set_pinned(self, id: str, value: bool) -> None:
         rec = self.get(id)
@@ -257,15 +482,13 @@ class MemoryRegistry:
             self.update(rec)
 
     # @spec MI-REG-009
+    def _write(self, records: list[dict]) -> None:
+        """Caller holds the persona-dir lock."""
+        _atomic_write(self.path, _records_to_jsonl(records))
+
     def save(self, records: list[dict]) -> None:
-        # pid-unique tmp: concurrent autolearn processes (plugin-spawned
-        # compose, scheduled jobs, installer) must not clobber each other's
-        # tmp files during the write->replace window.
-        tmp = self.path.with_suffix(self.path.suffix + f".{os.getpid()}.tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            for r in records:
-                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp, self.path)
+        with _dir_lock(self.persona_dir):
+            self._write(records)
 
 
 # ---------------------------------------------------------------------------
@@ -358,29 +581,32 @@ def migrate_from_legacy(persona_dir: Path) -> int:
     # writes the .registry_migrated marker — so migrate_from_legacy short-
     # circuits on every subsequent call and the file is never created. An empty
     # JSONL file is the valid representation of an empty registry.
-    tmp = registry_path.with_suffix(registry_path.suffix + f".{os.getpid()}.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        for r in records:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-    os.replace(tmp, registry_path)
+    with _dir_lock(persona_dir):
+        if not registry_path.exists():
+            _atomic_write(registry_path, _records_to_jsonl(records))
 
-    # @spec MI-REG-014: preserve legacy memory.md, stop loading it
-    if memory_md.exists():
-        legacy = persona_dir / "memory.md.legacy"
-        try:
-            if not legacy.exists():
-                os.replace(memory_md, legacy)
-        except OSError:
-            pass  # leave original in place rather than risk data loss
+        # @spec MI-REG-014: preserve legacy memory.md, stop loading it
+        if memory_md.exists():
+            legacy = persona_dir / "memory.md.legacy"
+            try:
+                if not legacy.exists():
+                    os.replace(memory_md, legacy)
+            except OSError:
+                pass  # leave original in place rather than risk data loss
 
-    marker.write_text(today() + f"\n# migrated {len(records)} records, skipped {skips} orphans\n")
+        _atomic_write(
+            marker,
+            today() + f"\n# migrated {len(records)} records, skipped {skips} orphans\n",
+        )
     return len(records)
 
 
 def debug_log(persona_dir: Path, msg: str) -> None:
-    """Best-effort debug log alongside the autolearn debug.log convention."""
+    """Best-effort debug log under the autolearn store root."""
     try:
-        with (Path.home() / ".autolearn" / "debug.log").open("a", encoding="utf-8") as fh:
+        home = Path(os.environ.get("AUTOLEARN_HOME", Path.home() / ".autolearn"))
+        home.mkdir(parents=True, exist_ok=True)
+        with (home / "debug.log").open("a", encoding="utf-8") as fh:
             fh.write(f"[registry] {msg}\n")
     except OSError:
         pass
