@@ -5,7 +5,7 @@
 #   bash install.sh                    # run from cloned repo
 #   bash install.sh /path/to/repo      # specify repo path
 #
-# Or one-liner:
+# Or one-liner (pins nothing: prefer a tag/commit URL for reproducibility):
 #   curl -fsSL https://raw.githubusercontent.com/ericmjl/agent-autolearn/main/install.sh | bash
 #
 # Installs for every harness detected on the machine:
@@ -62,112 +62,194 @@ rm -rf "$SKILLS_DIR/autolearn-reviewer" "$SKILLS_DIR/autolearn-curator" "$SKILLS
 rm -rf "$SKILLS_DIR/autolearn"
 cp -r "$REPO_DIR/skills/autolearn" "$SKILLS_DIR/"
 
-# 3. Patch opencode.json
+# 3. Patch opencode.json. The path travels through argv (never interpolated
+# into Python source), and every write is atomic with a .bak copy of the
+# previous file. Unknown keys and existing list order are preserved.
 echo "[3/5] Configuring opencode.json..."
 mkdir -p "$(dirname "$OPENCODE_JSON")"
 
-python3 -c "
-import json, os, sys
+python3 - "$OPENCODE_JSON" <<'PY'
+import json
+import os
+import shutil
+import sys
 
-path = '$OPENCODE_JSON'
-
-if os.path.exists(path):
+path = sys.argv[1]
+existed = os.path.exists(path)
+if existed:
     with open(path) as f:
         data = json.load(f)
 else:
     data = {}
+original = json.loads(json.dumps(data))
 
-changed = False
+
+def ensure_entry(key, entry):
+    """Append `entry` to the list at `key`, preserving existing order."""
+    current = data.get(key)
+    if current is None:
+        current = []
+    elif not isinstance(current, list):
+        current = [current]
+    if entry not in current:
+        current.append(entry)
+    data[key] = current
+
 
 # plugin — v1 shell (read by OpenCode v1 via the 'plugin' key; OpenCode v2
 # normalizes the same key, where the v1 function export is expected to fail
 # schema validation with a warning — harmless, the v2 entry below is what
 # v2 actually loads).
-if 'plugin' not in data:
-    data['plugin'] = []
-plugins = data['plugin'] if isinstance(data['plugin'], list) else [data['plugin']]
-plugin_entry = './plugins/autolearn.js'
-if plugin_entry not in plugins:
-    plugins.append(plugin_entry)
-    data['plugin'] = plugins
-    changed = True
+ensure_entry("plugin", "./plugins/autolearn.js")
 
 # plugins — v2 shell (native v2 key; OpenCode v1 ignores unknown top-level
 # keys, so both versions can share this file).
-if 'plugins' not in data:
-    data['plugins'] = []
-plugins_v2 = data['plugins'] if isinstance(data['plugins'], list) else [data['plugins']]
-plugin_v2_entry = './plugins/autolearn-v2.js'
-if plugin_v2_entry not in plugins_v2:
-    plugins_v2.append(plugin_v2_entry)
-    data['plugins'] = plugins_v2
-    changed = True
+ensure_entry("plugins", "./plugins/autolearn-v2.js")
 
 # instructions — point at the generated context view (Memory Insight);
 # strip any superseded memory.md paths (persona + flat-layout).
-if 'instructions' not in data:
-    data['instructions'] = []
-instructions = data['instructions'] if isinstance(data['instructions'], list) else [data['instructions']]
-ctx_entry = os.path.expanduser('~/.autolearn/personas/default/memory.context.md')
-# Strip superseded memory.md paths (persona + flat layout), matching both
-# expanded absolute paths and literal-tilde forms.
+instructions = data.get("instructions")
+if instructions is None:
+    instructions = []
+elif not isinstance(instructions, list):
+    instructions = [instructions]
 superseded = {
-    os.path.expanduser('~/.autolearn/personas/default/memory.md'),
-    os.path.expanduser('~/.autolearn/memory.md'),
-    '~/.autolearn/personas/default/memory.md',
-    '~/.autolearn/memory.md',
+    os.path.expanduser("~/.autolearn/personas/default/memory.md"),
+    os.path.expanduser("~/.autolearn/memory.md"),
+    "~/.autolearn/personas/default/memory.md",
+    "~/.autolearn/memory.md",
 }
 if any(i in superseded for i in instructions):
     instructions = [i for i in instructions if i not in superseded]
-    data['instructions'] = instructions
-    changed = True
+ctx_entry = os.path.expanduser("~/.autolearn/personas/default/memory.context.md")
 if ctx_entry not in instructions:
     instructions.append(ctx_entry)
-    data['instructions'] = instructions
-    changed = True
+data["instructions"] = instructions
 
 # agent — the reviewer role the plugin spawns via 'run --agent'. The prompt
 # points at the consolidated autolearn skill (reviewer reference).
-if 'agent' not in data:
-    data['agent'] = {}
 reviewer_prompt = (
-    'Load the autolearn skill and follow references/reviewer.md to review '
-    'the attached conversation for learning opportunities. Take immediate '
-    'action: record observations, update memory, create or patch skills.'
+    "Load the autolearn skill and follow references/reviewer.md to review "
+    "the attached conversation for learning opportunities. Take immediate "
+    "action: record observations, update memory, create or patch skills."
 )
-if 'autolearn-reviewer' not in data['agent']:
-    data['agent']['autolearn-reviewer'] = {
-        'description': 'Reviews past conversations for self-improvement opportunities',
-        'hidden': True,
-        'steps': 20,
-        'prompt': reviewer_prompt,
-        'permission': {
-            'bash': 'allow',
-            'read': 'allow',
-            'glob': 'allow',
-            'grep': 'allow',
-            'write': 'allow',
-            'edit': 'deny',
-            'webfetch': 'deny',
-            'task': 'deny',
-            'skill': 'allow',
-            'external_directory': 'allow'
-        }
-    }
-    changed = True
-elif data['agent']['autolearn-reviewer'].get('prompt') != reviewer_prompt:
-    data['agent']['autolearn-reviewer']['prompt'] = reviewer_prompt
-    changed = True
 
-with open(path, 'w') as f:
+if not isinstance(data.get("agent"), dict):
+    data["agent"] = {}
+reviewer = data["agent"].get("autolearn-reviewer")
+if not isinstance(reviewer, dict):
+    reviewer = {}
+    data["agent"]["autolearn-reviewer"] = reviewer
+
+# Merge (never recreate the agent dict): unknown keys inside it survive.
+reviewer["description"] = "Reviews past conversations for self-improvement opportunities"
+reviewer["hidden"] = True
+reviewer["steps"] = 20
+reviewer["prompt"] = reviewer_prompt
+
+# Shell rules pin argv[0] to the installed CLI: after `uv run --no-project`
+# comes the exact scripts directory, in both the literal `$HOME/...` form a
+# model may emit and the expanded-home form. This is a spend/egress brake, not
+# a proof of no code execution: the permission scanner cannot rule out
+# quoted/dynamic constructs, and command chaining remains a residual risk
+# (mitigated by the reviewer prompt treating conversation text as untrusted
+# data). `--no-project` is mandatory for every documented CLI command.
+home = os.path.expanduser("~")
+scripts_dirs = (
+    "$HOME/.agents/skills/autolearn/scripts",
+    home + "/.agents/skills/autolearn/scripts",
+)
+v1_bash = {"*": "deny"}
+v2_shell = [{"action": "shell", "resource": "*", "effect": "deny"}]
+for scripts_dir in scripts_dirs:
+    for resource in (
+        "uv run --no-project " + scripts_dir + "/autolearn.py *",
+        "uv run --no-project " + scripts_dir + "/improve.py observe *",
+        "uv run --no-project " + scripts_dir + "/improve.py due",
+    ):
+        v1_bash[resource] = "allow"
+        v2_shell.append({"action": "shell", "resource": resource, "effect": "allow"})
+
+# OpenCode V1 (permission object). Granular form: last matching rule wins,
+# so the "*" deny comes first and the narrow allows follow. `write` is
+# intentionally absent: V1 documents `edit` as covering edit/write/patch, and
+# the old `write: allow` + `edit: deny` pair was self-contradictory. Git
+# commands are NOT allowed: `git log --ext-diff` and pager handling are an
+# arbitrary-code-execution class the reviewer does not need.
+reviewer["permission"] = {
+    "bash": v1_bash,
+    "read": "allow",
+    "glob": "allow",
+    "grep": "allow",
+    "edit": {
+        "*": "deny",
+        "~/.autolearn/*": "allow",
+        "~/.agents/skills/*": "allow",
+    },
+    "webfetch": "deny",
+    "task": "deny",
+    "skill": "allow",
+    "external_directory": {
+        "*": "deny",
+        "~/.autolearn/*": "allow",
+        "~/.agents/skills/*": "allow",
+    },
+}
+
+# OpenCode V2 (ordered permissions array; V1 ignores this key). The base
+# policy starts with `*/* = allow`, so every deny is restated here; agent
+# rules append after global rules. V1 `bash` → V2 `shell`, V1 `task` → V2
+# `subagent`, and the shell rules repeat the exact-prefix argv[0] pinning.
+# `mode: "all"` is required because the wrapper selects the agent with
+# `run --agent` (a subagent-only mode restricts it to the subagent tool).
+if not isinstance(data.get("agents"), dict):
+    data["agents"] = {}
+agents_v2 = data["agents"].get("autolearn-reviewer")
+if not isinstance(agents_v2, dict):
+    agents_v2 = {}
+    data["agents"]["autolearn-reviewer"] = agents_v2
+agents_v2["description"] = "Reviews past conversations for self-improvement opportunities"
+agents_v2["mode"] = "all"
+agents_v2["system"] = reviewer_prompt
+agents_v2["permissions"] = (
+    v2_shell
+    + [{"action": "read", "resource": "*", "effect": "allow"}]
+    + [
+        {"action": "edit", "resource": "*", "effect": "deny"},
+        {"action": "edit", "resource": "~/.autolearn/*", "effect": "allow"},
+        {"action": "edit", "resource": "~/.agents/skills/*", "effect": "allow"},
+        {"action": "webfetch", "resource": "*", "effect": "deny"},
+        {"action": "subagent", "resource": "*", "effect": "deny"},
+        {"action": "skill", "resource": "*", "effect": "allow"},
+        {"action": "external_directory", "resource": "*", "effect": "deny"},
+        {"action": "external_directory", "resource": "~/.autolearn/*", "effect": "allow"},
+        {"action": "external_directory", "resource": "~/.agents/skills/*", "effect": "allow"},
+    ]
+)
+
+changed = data != original
+
+# Atomic write: temp file next to the target, .bak of the previous file, then
+# os.replace. Keep the user's config mode (never force 0600 on it).
+mode = 0o644
+if existed:
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        pass
+    shutil.copyfile(path, path + ".bak")
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
-    f.write('\n')
+    f.write("\n")
+os.chmod(tmp, mode)
+os.replace(tmp, path)
 
 if changed:
-    print('  Updated ' + path)
+    print("  Updated " + path)
 else:
-    print('  Already configured (' + path + ')')
-" 2>&1
+    print("  Already configured (" + path + ")")
+PY
 
 # 4. Initialize + bootstrap the registry (migrates legacy memory.md if present)
 echo "[4/5] Initializing autolearn store..."
@@ -175,12 +257,16 @@ CLI="$SKILLS_DIR/autolearn/scripts/autolearn.py"
 if [[ ! -f "$CLI" ]]; then
   CLI="$SKILLS_DIR/autolearn-reviewer/scripts/autolearn.py"
 fi
+# --no-project: the installer may run from inside a third-party project, and
+# without the flag uv would resolve THAT project's environment/build backend.
+HAVE_UV=false
 if command -v uv &>/dev/null; then
-    uv run "$CLI" init
-    uv run "$CLI" retention score   # migrates legacy store -> registry, scores tiers
-    uv run "$CLI" memory compose    # generate memory.context.md from the registry
+  HAVE_UV=true
+  uv run --no-project "$CLI" init
+  uv run --no-project "$CLI" retention score   # migrates legacy store -> registry, scores tiers
+  uv run --no-project "$CLI" memory compose    # generate memory.context.md from the registry
 else
-    echo "  Warning: uv not found. Run manually: uv run $CLI init"
+  echo "  Warning: uv not found. Run manually: uv run --no-project $CLI init"
 fi
 
 # 5. Verify
@@ -194,8 +280,14 @@ OK=true
 [[ -f "$SKILLS_DIR/autolearn/SKILL.md" ]] || { echo "  MISSING: skills/autolearn"; OK=false; }
 [[ -f "$SKILLS_DIR/autolearn/scripts/autolearn.py" ]] || { echo "  MISSING: skills/autolearn/scripts/autolearn.py"; OK=false; }
 [[ -f "$SKILLS_DIR/autolearn/scripts/improve.py" ]] || { echo "  MISSING: skills/autolearn/scripts/improve.py"; OK=false; }
-[[ -f "$HOME/.autolearn/personas/default/memory.context.md" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memory.context.md"; OK=false; }
-[[ -f "$HOME/.autolearn/personas/default/memories.jsonl" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memories.jsonl"; OK=false; }
+[[ -f "$SKILLS_DIR/autolearn/references/reviewer.md" ]] || { echo "  MISSING: skills/autolearn/references/reviewer.md"; OK=false; }
+[[ -f "$SKILLS_DIR/autolearn/scripts/sync_crypto.py" ]] || { echo "  MISSING: skills/autolearn/scripts/sync_crypto.py"; OK=false; }
+if [[ "$HAVE_UV" == true ]]; then
+  [[ -f "$HOME/.autolearn/personas/default/memory.context.md" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memory.context.md"; OK=false; }
+  [[ -f "$HOME/.autolearn/personas/default/memories.jsonl" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memories.jsonl"; OK=false; }
+else
+  echo "  Warning: uv not found; skipping store-file checks."
+fi
 
 echo ""
 if $OK; then

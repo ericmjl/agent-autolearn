@@ -456,10 +456,10 @@ Existing flat-layout installs are migrated to `personas/default/` automatically 
 | Risk | Mitigation |
 |------|------------|
 | Review spawning loops | `AUTOLEARN_REVIEWER=1` guard prevents recursive spawning; buffer depth check skips reviews containing review content. v2 additionally marks reviewer sessions by agent/title inside the shared service |
-| Lost conversation on exit | v1: process-level `beforeExit` and signal handlers dispatch a final review before shutdown. v2: the service outlives sessions; threshold + turn-boundary reviews cover the same content |
+| Lost conversation on exit | v1: a single process-level `beforeExit` handler (guarded by a global symbol so plugin reloads cannot stack listeners) dispatches a final review before shutdown; no `SIGINT`/`SIGTERM` handlers and no `process.exit`. v2: the service outlives sessions; threshold + turn-boundary reviews cover the same content |
 | Memory bloat / staleness | _(Memory Insight)_ Durable unbounded `memories.jsonl` registry; forgetting driven by Ebbinghaus decay + grace-period eviction, not a FIFO char cap. Context window kept bounded by the relevance-ranked composer (soft budget). Legacy `memory.md` 3000-char FIFO cap retired post-migration. _(previously: 3000-char cap with oldest-first trimming — caused silent staleness + orphan strength records)_ |
 | Stale review files | Auto-cleanup based on `stale_after_days` config |
-| Secret leakage | Regex redaction of API keys, tokens, passwords from buffered messages |
+| Secret leakage | Redaction runs before truncation on buffered messages: PEM private keys, JWTs, Anthropic/OpenAI keys, AWS key ids, GitHub/GitLab tokens, Slack tokens, URL-embedded credentials, `NAME=secret` assignments, then the legacy keyword regex. Best-effort only: high-entropy strings without a known prefix are not detectable. Reviewer/curator subprocesses also get a minimal env allowlist and a granular permission allowlist |
 | Concurrent writes | Review subprocess writes to unique timestamped files; no file-level contention |
 | Sync server breach | Server stores only ciphertext — no plaintext exposure even with full DB access |
 | Lost encryption key | Data is irrecoverable by design. `sync export-key` creates offline backup |

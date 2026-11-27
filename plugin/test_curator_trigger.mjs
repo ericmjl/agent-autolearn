@@ -10,15 +10,18 @@
  *   C. Wrapper --curator mode E2E against a stubbed harness binary
  *      (single-flight gate, stale reclaim, spawned prompt, session cleanup)
  *   D. Review-path regression (min_interval_ms still gates reviews)
+ *   D1. Default interval gate with no config.yaml (180s, not 0s)
  *   E. Full-chain integration: runReviewSubprocess fires review + curator
  *   F. Large-review regression (issue #21: >32 KB review spawns via file path + stdin)
+ *   G. sync_after_review gate (post-review and post-curator pushes)
+ *   H2. Store hardening (0700/0600 modes, atomic writes, symlink degradation)
  *
  * All state lives under a temp AUTOLEARN_HOME; the real ~/.autolearn is
  * never touched. The module resolves its path constants from AUTOLEARN_HOME
  * at import time, so the env var is set before the dynamic import.
  */
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync } from "fs"
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync, statSync, symlinkSync, readdirSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { spawnSync } from "child_process"
@@ -27,7 +30,7 @@ const HOME = mkdtempSync(join(tmpdir(), "al-curator-test-"))
 process.env.AUTOLEARN_HOME = HOME
 process.env.AUTOLEARN_DEBUG = "1"
 
-const { curatorDue, maybeSpawnCurator, ensureStore, runReviewSubprocess, wrapperCommand, OBS_FILE, WRAPPER_SCRIPT } = await import("./autolearn-core.mjs")
+const { curatorDue, maybeSpawnCurator, ensureStore, runReviewSubprocess, wrapperCommand, atomicWrite, OBS_FILE, WRAPPER_SCRIPT, BIN_DIR, SKILLS_DIR, REVIEWS_DIR, CONFIG_FILE } = await import("./autolearn-core.mjs")
 
 // win32 cannot exec the POSIX wrapper directly (EFTYPE); route it through
 // Git Bash, mirroring the plugin's own spawn routing (ccfb8c6).
@@ -205,6 +208,43 @@ r = spawnWrapper([reviewFileD2, "--agent", "autolearn-reviewer", "--title", "t"]
 ok(r.status === 0 && fakeLines().length === afterFirstReview, "second immediate review blocked by min_interval_ms (gate intact)")
 
 // ---------------------------------------------------------------------------
+console.log("D1. Default interval gate with no config.yaml")
+
+// Fresh AUTOLEARN_HOME with NO config.yaml: the wrapper must fall back to the
+// 180s default. Before the fix it read the never-assigned MIN_INTERVAL,
+// computed 0 seconds, and admitted back-to-back reviews.
+const DHOME = mkdtempSync(join(tmpdir(), "al-no-config-"))
+const DLOG = join(DHOME, "harness.log")
+const dFake = join(DHOME, "fake-oc-d1")
+writeFileSync(dFake, `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_D1_LOG"
+if [ "$1" = "run" ]; then
+  cat >/dev/null 2>&1
+  echo '{"sessionID": "d1-session"}'
+fi
+exit 0
+`)
+chmodSync(dFake, 0o755)
+const dEnv = {
+  ...process.env,
+  AUTOLEARN_HOME: DHOME,
+  AUTOLEARN_HARNESS_BIN: dFake,
+  FAKE_D1_LOG: DLOG,
+  AUTOLEARN_SYNC_API_KEY: "", // keep sync push silent
+}
+const dCount = () => (existsSync(DLOG) ? readFileSync(DLOG, "utf-8").split("\n").filter(Boolean).length : 0)
+const dReview1 = join(DHOME, "review-d1a.md")
+const dReview2 = join(DHOME, "review-d1b.md")
+writeFileSync(dReview1, "## Conversation\n\nD1-A unique content\n")
+writeFileSync(dReview2, "## Conversation\n\nD1-B different content\n")
+const dRun1 = spawnWrapper([dReview1, "--agent", "autolearn-reviewer", "--title", "t"], { env: dEnv, encoding: "utf-8", timeout: 15000 })
+const dAfter1 = dCount()
+ok(dRun1.status === 0 && dAfter1 > 0, "first review without config.yaml runs")
+const dRun2 = spawnWrapper([dReview2, "--agent", "autolearn-reviewer", "--title", "t"], { env: dEnv, encoding: "utf-8", timeout: 15000 })
+ok(dRun2.status === 0 && dCount() === dAfter1, "second immediate review blocked by the 180s default interval")
+rmSync(DHOME, { recursive: true, force: true })
+
+// ---------------------------------------------------------------------------
 console.log("E. Full chain: runReviewSubprocess -> review spawn + curator trigger")
 
 // Open the review interval gate (test speed only) and clear curator state so
@@ -262,6 +302,140 @@ while (Date.now() < deadline && !fakeLines().slice(reviewBeforeF).some((l) => l.
   await new Promise((res2) => setTimeout(res2, 200))
 }
 ok(fakeLines().slice(reviewBeforeF).some((l) => l.includes(bigMarker)), "40 KB review content flowed to the harness on stdin")
+
+// ---------------------------------------------------------------------------
+console.log("G. sync_after_review gate (post-review and post-curator pushes)")
+
+// Isolated HOME so the wrapper resolves $HOME/.agents/.../autolearn.py from
+// our fixture, and a fake `uv` first on PATH records every sync push.
+const GHOME = mkdtempSync(join(tmpdir(), "al-sync-gate-"))
+// Deliberately NOT $HOME/.autolearn: the salt must be read from
+// $AUTOLEARN_HOME, so a wrapper that hardcodes $HOME/.autolearn fails here.
+const GAL = join(GHOME, "custom-store")
+mkdirSync(join(GAL, "personas", "default"), { recursive: true })
+writeFileSync(join(GAL, "personas", "default", "config.yaml"), "min_interval_ms: 0\n")
+const G_SYNC = join(GAL, "sync.yaml")
+writeFileSync(G_SYNC, "server_url: https://example.invalid\nsync_after_review: false\n")
+writeFileSync(join(GAL, ".encryption_salt"), "salt")
+mkdirSync(join(GHOME, ".agents", "skills", "autolearn", "scripts"), { recursive: true })
+writeFileSync(join(GHOME, ".agents", "skills", "autolearn", "scripts", "autolearn.py"), "")
+const GBIN = join(GHOME, "bin")
+mkdirSync(GBIN)
+const UV_LOG = join(GHOME, "uv.log")
+writeFileSync(join(GBIN, "uv"), `#!/bin/sh
+printf '%s SYNC=%s\\n' "$*" "\${AUTOLEARN_SYNC_API_KEY:-<unset>}" >> "$UV_LOG"
+exit 0
+`)
+chmodSync(join(GBIN, "uv"), 0o755)
+const GLOG = join(GHOME, "harness.log")
+const gFake = join(GHOME, "fake-oc-g")
+writeFileSync(gFake, `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_G_LOG"
+printf 'SYNC=%s\\n' "\${AUTOLEARN_SYNC_API_KEY:-<unset>}" >> "$FAKE_G_ENV_LOG"
+if [ "$1" = "run" ]; then
+  cat >/dev/null 2>&1
+  echo '{"sessionID": "g-session"}'
+fi
+exit 0
+`)
+chmodSync(gFake, 0o755)
+const GENVLOG = join(GHOME, "harness-env.log")
+const gEnv = {
+  ...process.env,
+  HOME: GHOME,
+  PATH: `${GBIN}:${process.env.PATH || ""}`,
+  AUTOLEARN_HOME: GAL,
+  AUTOLEARN_HARNESS_BIN: gFake,
+  FAKE_G_LOG: GLOG,
+  FAKE_G_ENV_LOG: GENVLOG,
+  AUTOLEARN_SYNC_API_KEY: "test-key",
+  UV_LOG,
+}
+const uvCalls = () => (existsSync(UV_LOG) ? readFileSync(UV_LOG, "utf-8").split("\n").filter(Boolean) : [])
+const gHarnessCalls = () => (existsSync(GLOG) ? readFileSync(GLOG, "utf-8").split("\n").filter(Boolean).length : 0)
+const gHarnessEnv = () => (existsSync(GENVLOG) ? readFileSync(GENVLOG, "utf-8").split("\n").filter(Boolean) : [])
+const gReview = (name, body) => {
+  const p = join(GHOME, name)
+  writeFileSync(p, `## Conversation\n\n${body}\n`)
+  return p
+}
+
+// sync_after_review: false -> review/curator run, but no push.
+const gRunReview1 = spawnWrapper([gReview("g1.md", "G1 unique content"), "--agent", "autolearn-reviewer", "--title", "t"], { env: gEnv, encoding: "utf-8", timeout: 15000 })
+const gHarness1 = gHarnessCalls()
+const gRunCur1 = spawnWrapper(["--curator"], { env: gEnv, encoding: "utf-8", timeout: 15000 })
+ok(gRunReview1.status === 0 && gRunCur1.status === 0, "runs exit 0 with sync disabled")
+ok(gHarness1 >= 2 && gHarnessCalls() > gHarness1, "review and curator both ran while sync disabled")
+ok(uvCalls().length === 0, "sync_after_review: false -> no uv sync push from either path")
+ok(gHarnessEnv().length > 0, "harness env captured")
+ok(gHarnessEnv().every((l) => l === "SYNC=<unset>"), "harness child never inherits AUTOLEARN_SYNC_API_KEY")
+
+// sync_after_review: true -> exactly one push per run, always --no-project.
+writeFileSync(G_SYNC, "server_url: https://example.invalid\nsync_after_review: true\n")
+const gHarnessBefore2 = gHarnessCalls()
+const gRunReview2 = spawnWrapper([gReview("g2.md", "G2 unique content"), "--agent", "autolearn-reviewer", "--title", "t"], { env: gEnv, encoding: "utf-8", timeout: 15000 })
+const gRunCur2 = spawnWrapper(["--curator"], { env: gEnv, encoding: "utf-8", timeout: 15000 })
+const calls = uvCalls()
+ok(gRunReview2.status === 0 && gRunCur2.status === 0, "runs exit 0 with sync enabled")
+ok(gHarnessCalls() > gHarnessBefore2, "both paths still ran the harness")
+ok(calls.length === 2, "sync_after_review: true -> one push per run (review + curator)")
+ok(calls.every((l) => /^run --no-project .*autolearn\.py sync push SYNC=test-key$/.test(l)),
+  "pushes use uv run --no-project and receive the sync key inline")
+ok(gHarnessEnv().every((l) => l === "SYNC=<unset>"), "harness still sees no sync key after the push path")
+rmSync(GHOME, { recursive: true, force: true })
+
+// ---------------------------------------------------------------------------
+console.log("H2. Store hardening (modes, atomic writes, symlink degradation)")
+
+const modeOf = (p) => statSync(p).mode & 0o777
+for (const [label, dir] of [
+  ["personas", join(HOME, "personas")],
+  ["default persona", join(HOME, "personas", "default")],
+  ["bin", BIN_DIR],
+  ["skills", SKILLS_DIR],
+  ["reviews", REVIEWS_DIR],
+]) {
+  ok(modeOf(dir) === 0o700, `${label} dir mode 0700`)
+}
+ok(modeOf(CONFIG_FILE) === 0o600, "config.yaml mode 0600")
+ok(modeOf(WRAPPER_SCRIPT) === 0o544, "wrapper is r-x (0544)")
+
+const resH = runReviewSubprocess({
+  reviewMd: "# Autolearn Review\n\n## Conversation\n\nH2-MARKER\n",
+  title: "h2",
+  project: "h2",
+  trigger: "test",
+  env,
+})
+ok(resH.ok === true && resH.reviewFile && existsSync(resH.reviewFile), "review file written by the real path")
+ok(resH.reviewFile && modeOf(resH.reviewFile) === 0o600, "written review file mode 0600")
+
+const probe = join(HOME, "atomic-probe.txt")
+const huge = "z".repeat(2_000_000)
+atomicWrite(probe, huge)
+ok(readFileSync(probe, "utf-8").length === huge.length, "atomic write content complete (2MB)")
+ok(!existsSync(`${probe}.${process.pid}.tmp`), "atomic write leaves no temp file")
+ok(!readdirSync(HOME).some((f) => f.endsWith(".tmp")), "no *.tmp leftovers in AUTOLEARN_HOME")
+ok(modeOf(probe) === 0o600, "atomic write default mode 0600")
+
+// A symlinked managed root must degrade: ensureStore() returns false and the
+// symlink target receives nothing.
+const symHome = mkdtempSync(join(tmpdir(), "al-symlink-home-"))
+const symTarget = mkdtempSync(join(tmpdir(), "al-symlink-target-"))
+symlinkSync(symTarget, join(symHome, "personas"))
+const coreUrl = new URL("./autolearn-core.mjs", import.meta.url).href
+const symChild = spawnSync(process.execPath, ["--input-type=module", "-e",
+  "const core = await import(process.env.CORE_URL); console.log(String(core.ensureStore()))",
+], {
+  env: { ...process.env, AUTOLEARN_HOME: symHome, CORE_URL: coreUrl },
+  encoding: "utf-8",
+  timeout: 30000,
+})
+ok((symChild.stdout || "").trim() === "false",
+  `symlinked personas -> ensureStore() false (stdout ${JSON.stringify((symChild.stdout || "").trim())}, stderr ${JSON.stringify((symChild.stderr || "").slice(0, 200))})`)
+ok(readdirSync(symTarget).length === 0, "no write-through into the symlink target")
+rmSync(symHome, { recursive: true, force: true })
+rmSync(symTarget, { recursive: true, force: true })
 
 // ---------------------------------------------------------------------------
 
