@@ -29,12 +29,16 @@ import argparse
 import getpass
 import json
 import os
+import re
+import secrets
 import sqlite3
 import sys
+import tempfile
 import time
 import uuid as uuid_mod
 from datetime import date, datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import requests
@@ -117,6 +121,69 @@ SYNC_CONFIG_FILE = DATA_HOME / "sync.yaml"
 SALT_FILE = DATA_HOME / ".encryption_salt"
 
 
+# --- Filesystem hygiene (C10) ----------------------------------------------
+
+def _private_mkdir(path: Path) -> None:
+    """Create a data directory and force mode 0700 (umask can strip it)."""
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    """Write text atomically: mkstemp in the target dir, fsync, replace, chmod."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _ensure_file_mode(path: Path, mode: int = 0o600) -> None:
+    """Best-effort chmod for a file created by an append/open path."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+# --- C1 text normalization (shared contract with registry.py) --------------
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+_WS_RE = re.compile(r"[ \t\n\r\f\v\u00a0]+")
+
+
+def _normalize_scalar(text: str, max_len: int = 500) -> str:
+    """C1 rules: strip ANSI/C0 controls, collapse whitespace, cap length.
+
+    Prefers registry.normalize_text (C1, owned by registry.py) and falls back
+    to the local copy so the CLI never depends on import order.
+    """
+    fn = getattr(registry, "normalize_text", None)
+    if fn is not None:
+        return fn(text, max_len)
+    value = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    value = _ANSI_RE.sub("", value)
+    value = "".join(
+        ch for ch in value
+        if ch in ("\n", "\t") or ord(ch) >= 0x20
+    )
+    value = _WS_RE.sub(" ", value).strip()
+    return value[:max_len]
+
+
 # @spec SYNC-PER-006
 def set_persona(name: str) -> None:
     """Reassign all module-level file paths to point at personas/<name>/."""
@@ -140,12 +207,11 @@ def set_persona(name: str) -> None:
 
 # @spec KS-MEM-001
 def ensure_dirs():
-    DATA_HOME.mkdir(parents=True, exist_ok=True)
+    _private_mkdir(DATA_HOME)
     migrate_to_personas()
     init_registry()
-    ACTIVE_PERSONA_DIR.mkdir(parents=True, exist_ok=True)
-    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
-    ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+    for d in (PERSONAS_DIR, ACTIVE_PERSONA_DIR, SKILLS_DIR, ARCHIVE_DIR):
+        _private_mkdir(d)
 
 
 # --- Persona migration + registry ---
@@ -216,8 +282,8 @@ def load_registry() -> dict:
 
 
 def save_registry(registry: dict) -> None:
-    DATA_HOME.mkdir(parents=True, exist_ok=True)
-    REGISTRY_FILE.write_text(json.dumps(registry, indent=2) + "\n")
+    _private_mkdir(DATA_HOME)
+    _atomic_write(REGISTRY_FILE, json.dumps(registry, indent=2) + "\n")
 
 
 def resolve_persona_uuid(name: str, salt: bytes) -> str:
@@ -255,7 +321,7 @@ def read_md(path: Path) -> str:
 
 def write_md(path: Path, content: str):
     ensure_dirs()
-    path.write_text(content)
+    _atomic_write(path, content)
 
 
 def load_usage() -> dict:
@@ -269,7 +335,7 @@ def load_usage() -> dict:
 
 def save_usage(data: dict):
     ensure_dirs()
-    USAGE_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write(USAGE_FILE, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
 # @spec CP-OUT-005, CP-INT-001, SM-LC-013, SM-LC-014, SM-LC-015, SM-LC-016
@@ -419,8 +485,9 @@ def cmd_proposals_scan(args):
           f"{summary['new']} new proposals, {summary['updated']} updated "
           f"({summary['proposals_total']} total).")
     res = proposer.verify_pending(ACTIVE_PERSONA_DIR)
-    print(f"Verified {res['checked']} unverified proposals: "
-          f"{res['verified']} passed (auto-promote-ready).")
+    approved = len(proposer.promote_ready(ACTIVE_PERSONA_DIR))
+    print(f"Flagged {res['checked']} proposal(s) for human review "
+          f"({approved} human-approved).")
     promo = promote_proposals()
     if promo["created"]:
         print(f"Promoted {len(promo['created'])} new skill(s): {', '.join(promo['created'])}")
@@ -428,17 +495,30 @@ def cmd_proposals_scan(args):
         print(f"({len(promo['skipped_already_existed'])} proposal(s) matched an existing skill)")
 
 
-# @spec LH-PROP-003 — auto-promote verified proposals to skills (gated by falsify)
+# @spec LH-PROP-003 — promote human-approved proposals to skills
 def promote_proposals() -> dict:
-    """Create skills for proposals whose common_resolution passed falsification.
+    """Create skills for proposals that a human explicitly approved.
 
-    The created skill carries a ``verify:`` block (the common_resolution), so the
-    new skill is itself falsifiable. Mirrors ``cmd_skill_create`` but is driven by
-    proposals and marks each consumed proposal ``promoted``.
+    Promotion requires ``status == pending``, ``verified is True`` AND
+    ``human_approved is True`` (delegated to ``proposer.promote_ready``); a
+    harvested ``verified: true`` alone never promotes. The created skill gets a
+    ``verify:`` block only when the command survives
+    ``falsify.parse_declared_command`` (C4), so it stays falsifiable without
+    embedding an executable injection. Marks each consumed proposal
+    ``promoted``.
     """
     proposals = proposer._load(ACTIVE_PERSONA_DIR)
+    # promote_ready() loads its own copy; use it only for the predicate and
+    # mutate the objects in `proposals`, which is what gets persisted below.
+    # Ids must be non-empty strings: an id-less record must never match the
+    # `None` id of another id-less record.
+    approved_ids = set()
+    for candidate in proposer.promote_ready(ACTIVE_PERSONA_DIR):
+        cid = candidate.get("id")
+        if isinstance(cid, str) and cid:
+            approved_ids.add(cid)
     ready = [p for p in proposals.values()
-             if p.get("status") == "pending" and p.get("verified") is True]
+             if isinstance(p.get("id"), str) and p.get("id") in approved_ids]
     created, skipped = [], []
     usage = load_usage()
     for p in ready:
@@ -453,21 +533,34 @@ def promote_proposals() -> dict:
             skipped.append(name)
             continue
         skill_dir.mkdir(parents=True, exist_ok=True)
-        desc = (p.get("request_summary") or "Auto-promoted from a recurring cross-session pattern.")[:200]
-        cmd = p.get("common_resolution") or ""
-        content = (
-            f"---\nname: {name}\ndescription: |\n  {desc}\n"
-            f"created_by: autolearn\ncreated_at: \"{date.today().isoformat()}\"\n"
-            "verify:\n"
-            f"  command: \"{cmd}\"\n"
-            "  expect_exit: 0\n---\n\n"
-            f"# {name.replace('-', ' ').title()}\n\n{desc}\n\n"
-            "## Instructions\n\n"
-            f"This skill was auto-promoted because users repeatedly requested it across "
-            f"{p.get('sessions_count', 0)} sessions, and the direct invocation was "
-            "verified to pass. Replace this TODO with concrete procedural steps.\n"
+        desc = _normalize_scalar(
+            p.get("request_summary")
+            or "Auto-promoted from a recurring cross-session pattern.",
+            500,
         )
-        skill_file.write_text(content)
+        cmd = (p.get("common_resolution") or "").strip()
+        meta = {
+            "name": name,
+            "description": desc,
+            "created_by": "autolearn",
+            "created_at": date.today().isoformat(),
+        }
+        # A verify block only for a single-line command that passes C4.
+        if cmd and "\n" not in cmd and "\r" not in cmd:
+            _argv, reason = falsify.parse_declared_command(cmd)
+            if reason is None:
+                meta["verify"] = {"command": cmd, "expect_exit": 0}
+        content = (
+            "---\n"
+            + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+            + "---\n\n"
+            + f"# {name.replace('-', ' ').title()}\n\n{desc}\n\n"
+            + "## Instructions\n\n"
+            + "This skill was auto-promoted because users repeatedly requested it across "
+            + f"{p.get('sessions_count', 0)} sessions, and the direct invocation was "
+            + "verified to pass. Replace this TODO with concrete procedural steps.\n"
+        )
+        skill_file.write_text(content, encoding="utf-8")
         usage[name] = {
             "created_by": "autolearn", "created_at": date.today().isoformat(),
             "use_count": 0, "patch_count": 0,
@@ -601,12 +694,80 @@ def _skills_matching_slug(skill_names: set, slug_toks: set) -> list[str]:
     return out
 
 
+# Known config keys: module-owned defaults plus the CLI/plugin/harness keys.
+# Derived programmatically so a renamed module default cannot drift.
+_EXTRA_CONFIG_TYPES: dict[str, type] = {
+    "review_threshold": int,
+    "session_review_on_idle": bool,
+    "max_conversation_buffer": int,
+    "min_interval_ms": int,
+    "max_reviews_per_day": int,
+    "curator_interval_days": int,
+    "stale_after_days": int,
+    "archive_after_days": int,
+    "escalation_threshold": int,
+    "unused_grace_days": int,
+    "wiki_enabled": bool,
+    "wiki_context_ledger_entries": int,
+    "wiki_context_recent_log_lines": int,
+    "server_url": str,
+}
+
+def _build_config_schema() -> dict[str, type]:
+    schema = dict(_EXTRA_CONFIG_TYPES)
+    for mod in (composer, falsify, outcomes, proposer, retention, shift,
+                shortcuts, wiki_layer):
+        for key, value in mod.DEFAULT_CONFIG.items():
+            schema.setdefault(key, type(value))
+    return schema
+
+
+CONFIG_SCHEMA: dict[str, type] = _build_config_schema()
+KNOWN_CONFIG_KEYS = frozenset(CONFIG_SCHEMA)
+
+
+def _config_type_ok(value, expected: type) -> bool:
+    if expected is bool:
+        return type(value) is bool
+    if expected is int:
+        # bool is an int subclass; True for context_budget_chars is a bug.
+        return type(value) is int
+    if expected is float:
+        return type(value) in (int, float)
+    if expected is str:
+        return type(value) is str
+    return isinstance(value, expected)
+
+
+def validate_config(data: dict) -> dict:
+    """Reject unknown keys and wrong value types; fail loudly (C10/R20c)."""
+    if not isinstance(data, dict):
+        raise SystemExit(
+            f"config.yaml: expected a mapping, got {type(data).__name__}"
+        )
+    unknown = sorted(k for k in data if k not in KNOWN_CONFIG_KEYS)
+    if unknown:
+        known = ", ".join(sorted(KNOWN_CONFIG_KEYS))
+        raise SystemExit(
+            f"config.yaml: unknown key '{unknown[0]}' (known: {known})"
+        )
+    for key, value in data.items():
+        expected = CONFIG_SCHEMA[key]
+        if not _config_type_ok(value, expected):
+            raise SystemExit(
+                f"config.yaml: '{key}' expects {expected.__name__}, "
+                f"got {type(value).__name__}"
+            )
+    return data
+
+
 def load_config() -> dict:
     if CONFIG_FILE.exists():
         try:
-            return yaml.safe_load(CONFIG_FILE.read_text()) or {}
+            data = yaml.safe_load(CONFIG_FILE.read_text()) or {}
         except Exception:
-            pass
+            return {}
+        return validate_config(data)
     return {}
 
 
@@ -621,8 +782,9 @@ def load_curator_state() -> dict:
 
 def save_curator_state(state: dict):
     ensure_dirs()
-    CURATOR_STATE_FILE.write_text(
-        json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+    _atomic_write(
+        CURATOR_STATE_FILE,
+        json.dumps(state, indent=2, ensure_ascii=False) + "\n",
     )
 
 
@@ -714,9 +876,7 @@ def refresh_context():
         reg = memory_registry()
         md = composer.compose(reg, set())
         out = ACTIVE_PERSONA_DIR / "memory.context.md"
-        tmp = out.with_suffix(out.suffix + f".{os.getpid()}.tmp")
-        tmp.write_text(md, encoding="utf-8")
-        os.replace(tmp, out)
+        _atomic_write(out, md)
     except Exception:
         pass  # context refresh must never break a memory write
 
@@ -847,9 +1007,7 @@ def cmd_memory_compose(args):
     ctx = composer.tokens(args.context) if getattr(args, "context", None) else set()
     md = composer.compose(reg, ctx)
     out = ACTIVE_PERSONA_DIR / "memory.context.md"
-    tmp = out.with_suffix(out.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(md, encoding="utf-8")
-    os.replace(tmp, out)
+    _atomic_write(out, md)
     n = max(0, md.count("\n- "))
     print(f"Wrote {out} ({n} entries, {len(md)} chars)")
 
@@ -909,7 +1067,9 @@ def cmd_user_list(args):
 def cmd_skill_create(args):
     ensure_dirs()
     name = slugify(args.name)
-    desc = args.description
+    desc = _normalize_scalar(args.description, 500)
+    if "\n" in desc or "\r" in desc or desc.startswith("---"):
+        sys.exit("invalid description: newline/section break")
     skill_dir = SKILLS_DIR / name
     skill_file = skill_dir / "SKILL.md"
 
@@ -919,23 +1079,24 @@ def cmd_skill_create(args):
 
     skill_dir.mkdir(parents=True, exist_ok=True)
 
-    content = f"""---
-name: {name}
-description: |
-  {desc}
-created_by: autolearn
-created_at: "{date.today().isoformat()}"
----
-
-# {name.replace("-", " ").title()}
-
-{desc}
-
-## Instructions
-
-TODO: Add specific instructions based on observed patterns.
-"""
-    skill_file.write_text(content)
+    # C3: scalars are normalized before dumping; YAML is never built with
+    # f-strings, so user text cannot inject frontmatter keys.
+    meta = {
+        "name": name,
+        "description": desc,
+        "created_by": "autolearn",
+        "created_at": date.today().isoformat(),
+    }
+    frontmatter = "---\n" + yaml.safe_dump(
+        meta, sort_keys=False, allow_unicode=True
+    ) + "---\n\n"
+    body = (
+        f"# {name.replace('-', ' ').title()}\n\n"
+        f"{desc}\n\n"
+        "## Instructions\n\n"
+        "TODO: Add specific instructions based on observed patterns.\n"
+    )
+    skill_file.write_text(frontmatter + body, encoding="utf-8")
 
     usage = load_usage()
     usage[name] = {
@@ -1722,12 +1883,12 @@ def cmd_search_status(args):
 
 
 def trim_jsonl(path: Path, max_lines: int = 1000):
-    """Trim a JSONL file to the last max_lines entries."""
+    """Trim a JSONL file to the last max_lines entries (atomic, 0600)."""
     try:
-        content = path.read_text()
+        content = path.read_text(encoding="utf-8")
         lines = content.strip().split("\n") if content.strip() else []
         if len(lines) > max_lines:
-            path.write_text("\n".join(lines[-max_lines:]) + "\n")
+            _atomic_write(path, "\n".join(lines[-max_lines:]) + "\n")
     except (OSError, IndexError):
         pass
 
@@ -1756,8 +1917,9 @@ def cmd_log_review_complete(args):
         topics_raw = getattr(args, "topics", "") or ""
         entry["topics"] = [t.strip() for t in topics_raw.split(",") if t.strip()]
 
-    with open(OBSERVATIONS_FILE, "a") as f:
+    with open(OBSERVATIONS_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    _ensure_file_mode(OBSERVATIONS_FILE)
 
     trim_jsonl(OBSERVATIONS_FILE, 1000)
 
@@ -1785,8 +1947,8 @@ def get_default_persona() -> str:
 
 
 def set_default_persona(name: str) -> None:
-    DATA_HOME.mkdir(parents=True, exist_ok=True)
-    DEFAULT_PERSONA_FILE.write_text(name + "\n")
+    _private_mkdir(DATA_HOME)
+    _atomic_write(DEFAULT_PERSONA_FILE, name + "\n")
 
 
 # @spec SYNC-PER-001
@@ -1809,11 +1971,19 @@ def cmd_persona_create(args):
     }
     save_registry(registry)
     # Seed default files
-    (persona_path / "memory.md").write_text(f"# Autolearn Memory ({name})\n\n<!-- Managed by autolearn. -->\n\n")
-    (persona_path / "user-profile.md").write_text("# User Profile\n\n<!-- Managed by autolearn. -->\n\n")
-    (persona_path / "config.yaml").write_text(
-        f"review_threshold: 5\nsession_review_on_idle: true\nmax_conversation_buffer: 50\n"
-        f"curator_interval_days: 7\nstale_after_days: 30\narchive_after_days: 90\nescalation_threshold: 3\n"
+    _atomic_write(
+        persona_path / "memory.md",
+        f"# Autolearn Memory ({name})\n\n<!-- Managed by autolearn. -->\n\n",
+    )
+    _atomic_write(
+        persona_path / "user-profile.md",
+        "# User Profile\n\n<!-- Managed by autolearn. -->\n\n",
+    )
+    _atomic_write(
+        persona_path / "config.yaml",
+        "review_threshold: 5\nsession_review_on_idle: true\nmax_conversation_buffer: 50\n"
+        "curator_interval_days: 7\nstale_after_days: 30\narchive_after_days: 90\n"
+        "escalation_threshold: 3\n",
     )
     print(f"Created persona: {name} at {persona_path}")
     print(f"  UUID: {registry[name]['uuid']}")
@@ -1917,6 +2087,98 @@ SYNC_FILES = [
 
 DEFAULT_SERVER_URL = "http://localhost:3001"
 
+# High-water mark: shared across personas, lives next to sync.yaml.
+HWM_FILE = DATA_HOME / ".last_sync.json"
+
+LOCAL_SERVER_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_server_url(url: str) -> str:
+    """C5 URL policy: https anywhere, http only for loopback hosts."""
+    text = (url or "").strip()
+    try:
+        parts = urlsplit(text)
+    except ValueError as exc:
+        raise SystemExit(
+            f"Invalid sync server URL {text!r}: {exc}"
+        ) from exc
+    if parts.scheme not in ("http", "https"):
+        raise SystemExit(
+            f"Invalid sync server URL {text!r}: expected http:// or https:// "
+            "(use https:// for any non-local server)."
+        )
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise SystemExit(f"Invalid sync server URL {text!r}: missing host.")
+    if parts.scheme == "http" and host not in LOCAL_SERVER_HOSTS:
+        raise SystemExit(
+            f"Refusing plaintext http:// to non-local host {host!r}. "
+            "Use https:// (TLS) for the sync server."
+        )
+    return text
+
+
+def load_hwm() -> dict:
+    """Load the rollback high-water mark; initialize on absence/corruption."""
+    default = {"timestamp": 0, "direction": "", "personas": {}}
+    if not HWM_FILE.exists():
+        return default
+    try:
+        data = json.loads(HWM_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return default
+    if not isinstance(data, dict):
+        return default
+    data.setdefault("timestamp", 0)
+    data.setdefault("direction", "")
+    if not isinstance(data.get("personas"), dict):
+        data["personas"] = {}
+    return data
+
+
+def save_hwm(data: dict) -> None:
+    ensure_dirs()
+    _atomic_write(HWM_FILE, json.dumps(data, indent=2) + "\n")
+
+
+def hwm_mark(hwm: dict, persona_id: str, key: str) -> int:
+    try:
+        return int(hwm["personas"][persona_id]["files"][key])
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def hwm_raise(hwm: dict, persona_id: str, key: str, updated_at: int) -> None:
+    persona = hwm["personas"].setdefault(persona_id, {})
+    if not isinstance(persona, dict):
+        persona = {}
+        hwm["personas"][persona_id] = persona
+    files = persona.setdefault("files", {})
+    if not isinstance(files, dict):
+        files = {}
+        persona["files"] = files
+    try:
+        previous = int(files.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        previous = 0
+    try:
+        current = int(updated_at)
+    except (TypeError, ValueError):
+        current = 0
+    files[key] = max(previous, current)
+
+
+def persona_sync_enabled(name: str) -> bool:
+    """False only when the persona registry opts out of sync (C5)."""
+    try:
+        data = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return True
+    meta = data.get(name) if isinstance(data, dict) else None
+    if not isinstance(meta, dict):
+        return True
+    return meta.get("sync_enabled", True) is not False
+
 
 def load_sync_config() -> dict:
     if SYNC_CONFIG_FILE.exists():
@@ -1929,7 +2191,11 @@ def load_sync_config() -> dict:
 
 def save_sync_config(config: dict) -> None:
     ensure_dirs()
-    SYNC_CONFIG_FILE.write_text(yaml.safe_dump(config, default_flow_style=False))
+    _atomic_write(SYNC_CONFIG_FILE, yaml.safe_dump(config, default_flow_style=False))
+    try:
+        os.chmod(SYNC_CONFIG_FILE, 0o600)
+    except OSError:
+        pass
 
 
 def load_last_sync() -> dict:
@@ -1943,7 +2209,7 @@ def load_last_sync() -> dict:
 
 def save_last_sync(data: dict) -> None:
     ensure_dirs()
-    LAST_SYNC_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    _atomic_write(LAST_SYNC_FILE, json.dumps(data, indent=2) + "\n")
 
 
 # @spec SYNC-PROTO-002
@@ -1959,7 +2225,7 @@ def get_api_key() -> str:
 
 def get_server_url() -> str:
     config = load_sync_config()
-    return config.get("server_url", DEFAULT_SERVER_URL)
+    return validate_server_url(config.get("server_url", DEFAULT_SERVER_URL))
 
 
 # @spec SYNC-PROTO-001, SYNC-PROTO-014
@@ -2006,7 +2272,7 @@ def ensure_registered(api_key: str) -> str:
                 "Check that AUTOLEARN_SYNC_API_KEY matches the key you first registered with."
             )
         if reg.status_code == 400:
-            raise SystemExit("API key too short (minimum 16 characters). Choose a longer key.")
+            raise SystemExit("API key too short (at least 32 characters). Choose a longer key.")
         raise SystemExit(f"Registration failed (HTTP {reg.status_code}): {reg.text}")
     raise SystemExit(f"Unexpected response from server (HTTP {r.status_code}): {r.text}")
 
@@ -2037,20 +2303,31 @@ def cmd_sync_login(args):
     """
     ensure_dirs()
 
-    # 1. Resolve server_url
+    # 1. Resolve server_url (validate before persisting)
     config = load_sync_config()
     if args.server_url:
-        config["server_url"] = args.server_url
+        config["server_url"] = validate_server_url(args.server_url)
         save_sync_config(config)
     elif not config.get("server_url"):
         server = input(f"Sync server URL [{DEFAULT_SERVER_URL}]: ").strip()
-        config["server_url"] = server or DEFAULT_SERVER_URL
+        config["server_url"] = validate_server_url(server or DEFAULT_SERVER_URL)
         save_sync_config(config)
+    server_url = get_server_url()
+    if urlsplit(server_url).scheme == "http":
+        print(
+            f"WARNING: sync server {server_url} uses plaintext http:// "
+            "(only acceptable for a local server)."
+        )
 
-    # 2. Ensure API key is registered (also validates connectivity)
-    api_key = get_api_key()
+    # 2. Ensure API key is registered (also validates connectivity).
+    # The key is generated when absent and never written to disk.
+    api_key = os.environ.get("AUTOLEARN_SYNC_API_KEY")
+    if not api_key:
+        api_key = secrets.token_urlsafe(32)
+        print(f"Generated API key (store it, it is not saved): {api_key}")
+        print(f"export AUTOLEARN_SYNC_API_KEY={api_key}")
     user_id = ensure_registered(api_key)
-    print(f"Authenticated to {get_server_url()} (user_id: {user_id[:12]}...)")
+    print(f"Authenticated to {server_url} (user_id: {user_id[:12]}...)")
 
     # 3. Salt: load existing, or generate new on first login
     if SALT_FILE.exists():
@@ -2123,17 +2400,23 @@ def cmd_sync_export_key(args):
 
 
 def encrypt_local_file(master_key: bytes, persona_id: str, rel_path: str) -> dict | None:
-    """Read a local file, encrypt it, return the push record, or None if missing."""
+    """Read a local file, encrypt it, return the push record, or None if missing.
+
+    The mtime is captured *before* encryption and bound into the AAD (C5), so a
+    peer cannot replay the blob under a different persona/key/timestamp.
+    """
     file_path = ACTIVE_PERSONA_DIR / rel_path
     if not file_path.exists():
         return None
+    updated_at = int(file_path.stat().st_mtime)
     plaintext = file_path.read_bytes()
     persona_key = sync_crypto.derive_persona_key(master_key, persona_id)
     file_key = sync_crypto.derive_file_key(persona_key, rel_path)
-    record = sync_crypto.encrypt(file_key, plaintext)
+    aad = sync_crypto.sync_aad(persona_id, rel_path, updated_at)
+    record = sync_crypto.encrypt(file_key, plaintext, associated_data=aad)
     record["key"] = rel_path
     record["tag"] = ""  # cryptography's AESGCM embeds the tag in ciphertext
-    record["updated_at"] = int(file_path.stat().st_mtime)
+    record["updated_at"] = updated_at
     return record
 
 
@@ -2141,17 +2424,28 @@ def encrypt_local_file(master_key: bytes, persona_id: str, rel_path: str) -> dic
 def cmd_sync_push(args):
     """Encrypt all local files and upload them to the sync server."""
     ensure_dirs()
+    if not persona_sync_enabled(ACTIVE_PERSONA):
+        print(f"persona '{ACTIVE_PERSONA}' is local-only (sync_enabled: false)")
+        return
     if not SALT_FILE.exists():
         raise SystemExit("Not logged in. Run `autolearn sync login` first.")
     salt = sync_crypto.load_salt(SALT_FILE)
     master_key = get_master_key_or_prompt()
     persona_id = resolve_persona_uuid(ACTIVE_PERSONA, salt)
     machine = sync_crypto.machine_id()
+    hwm = load_hwm()
 
     files_payload = []
     for rel_path in SYNC_FILES:
         record = encrypt_local_file(master_key, persona_id, rel_path)
         if record is not None:
+            mark = hwm_mark(hwm, persona_id, rel_path)
+            if record["updated_at"] < mark:
+                print(
+                    f"  WARNING: {rel_path} is older than the last synced "
+                    f"version ({record['updated_at']} < {mark}); server will "
+                    "resolve the conflict."
+                )
             files_payload.append(record)
 
     if not files_payload:
@@ -2178,6 +2472,11 @@ def cmd_sync_push(args):
     else:
         print(f"Pushed {len(files_payload)} file(s). No conflicts.")
 
+    for record in files_payload:
+        hwm_raise(hwm, persona_id, record["key"], record["updated_at"])
+    hwm["timestamp"] = int(time.time())
+    hwm["direction"] = "push"
+    save_hwm(hwm)
     save_last_sync({"timestamp": int(time.time()), "persona_id": persona_id, "direction": "push"})
 
 
@@ -2206,11 +2505,15 @@ def merge_observations(local_text: str, remote_text: str) -> str:
 def cmd_sync_pull(args):
     """Download encrypted blobs, decrypt locally, and merge."""
     ensure_dirs()
+    if not persona_sync_enabled(ACTIVE_PERSONA):
+        print(f"persona '{ACTIVE_PERSONA}' is local-only (sync_enabled: false)")
+        return
     if not SALT_FILE.exists():
         raise SystemExit("Not logged in. Run `autolearn sync login` first.")
     salt = sync_crypto.load_salt(SALT_FILE)
     master_key = get_master_key_or_prompt()
     persona_id = resolve_persona_uuid(ACTIVE_PERSONA, salt)
+    hwm = load_hwm()
 
     since = 0
     if not args.full:
@@ -2236,15 +2539,40 @@ def cmd_sync_pull(args):
     merged = 0
     skipped = 0
     tampered = 0
+    rolled_back = 0
+    migration_hint_printed = False
 
     for rec in files:
         rel_path = rec["key"]
-        file_key = sync_crypto.derive_file_key(persona_key, rel_path)
         try:
-            remote_plaintext = sync_crypto.decrypt(file_key, rec["nonce"], rec["ciphertext"])
+            updated_at = int(rec.get("updated_at", 0) or 0)
+        except (TypeError, ValueError):
+            updated_at = 0
+        mark = hwm_mark(hwm, persona_id, rel_path)
+        if updated_at < mark:
+            # Older than what a previous pull already accepted: refuse rollback.
+            rolled_back += 1
+            print(
+                f"  WARNING: {rel_path} is older than the high-water mark "
+                f"({updated_at} < {mark}), skipping"
+            )
+            continue
+
+        file_key = sync_crypto.derive_file_key(persona_key, rel_path)
+        aad = sync_crypto.sync_aad(persona_id, rel_path, updated_at)
+        try:
+            remote_plaintext = sync_crypto.decrypt(
+                file_key, rec["nonce"], rec["ciphertext"], associated_data=aad
+            )
         except sync_crypto.TamperError:
             # @spec SYNC-ENC-010
             print(f"  WARNING: tampering detected for {rel_path}, skipping")
+            if not migration_hint_printed:
+                print(
+                    "  NOTE: older blobs predate AAD binding; run sync push "
+                    "from a machine holding the plaintext"
+                )
+                migration_hint_printed = True
             tampered += 1
             continue
 
@@ -2252,32 +2580,40 @@ def cmd_sync_pull(args):
         if not local_path.exists():
             # @spec SYNC-PROTO-008
             local_path.parent.mkdir(parents=True, exist_ok=True)
-            local_path.write_bytes(remote_plaintext)
+            _atomic_write(local_path, remote_plaintext.decode("utf-8"))
             accepted += 1
+            hwm_raise(hwm, persona_id, rel_path, updated_at)
             continue
 
         # Merge strategy depends on file type.
         if rel_path == "observations.jsonl":
             # @spec SYNC-PROTO-009
-            local_text = local_path.read_text()
+            local_text = local_path.read_text(encoding="utf-8")
             remote_text = remote_plaintext.decode("utf-8")
             merged_text = merge_observations(local_text, remote_text)
             if merged_text != local_text:
-                local_path.write_text(merged_text)
+                _atomic_write(local_path, merged_text)
                 merged += 1
             else:
                 skipped += 1
         else:
             # @spec SYNC-PROTO-010
             local_mtime = int(local_path.stat().st_mtime)
-            if rec["updated_at"] > local_mtime:
-                local_path.write_bytes(remote_plaintext)
+            if updated_at > local_mtime:
+                _atomic_write(local_path, remote_plaintext.decode("utf-8"))
                 accepted += 1
             else:
                 skipped += 1
+        hwm_raise(hwm, persona_id, rel_path, updated_at)
 
-    print(f"Pull complete: {accepted} accepted, {merged} merged, {skipped} kept local, {tampered} tampered.")
+    print(
+        f"Pull complete: {accepted} accepted, {merged} merged, "
+        f"{skipped} kept local, {rolled_back} rolled back, {tampered} tampered."
+    )
 
+    hwm["timestamp"] = int(time.time())
+    hwm["direction"] = "pull"
+    save_hwm(hwm)
     save_last_sync({"timestamp": int(time.time()), "persona_id": persona_id, "direction": "pull"})
 
 
@@ -2597,6 +2933,11 @@ def main():
     if persona_name is None:
         persona_name = get_default_persona()
     set_persona(persona_name)
+
+    # A malformed config.yaml must fail loudly for every data command (R20c).
+    # `init` stays available so a broken config is always recoverable.
+    if args.command != "init":
+        load_config()
 
     cmd_map = commands.get(args.command)
     if isinstance(cmd_map, dict):

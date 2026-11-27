@@ -182,3 +182,35 @@ def test_enabled_false(tmp_path):
     (tmp_path / "config.yaml").write_text("wiki_enabled: false\n")
     assert wiki.enabled(tmp_path) is False
     assert wiki.enabled(tmp_path / "missing") is True  # fail-open default
+
+# --- slug validation / traversal (R20e) -------------------------------------
+
+@pytest.mark.parametrize("bad", [
+    "../../etc/passwd",
+    "../x",
+    "/abs",
+    "UPPER",
+    "-lead",
+    "with space",
+    "with.dot",
+    "",
+])
+def test_pattern_path_rejects_bad_slugs(tmp_path, bad):
+    with pytest.raises(SystemExit):
+        wiki.pattern_path(tmp_path, bad)
+
+
+def test_pattern_path_accepts_valid_slug(tmp_path):
+    p = wiki.pattern_path(tmp_path, "git-hooks")
+    assert p.parent == wiki.patterns_dir(tmp_path)
+    assert p.name == "git-hooks.md"
+
+
+def test_pattern_path_stays_under_patterns_dir(tmp_path):
+    p = wiki.pattern_path(tmp_path, "a" * 80)
+    assert p.resolve().is_relative_to(wiki.patterns_dir(tmp_path).resolve())
+
+
+def test_pattern_path_rejects_trailing_newline(tmp_path):
+    with pytest.raises(SystemExit):
+        wiki.pattern_path(tmp_path, "ok\n")

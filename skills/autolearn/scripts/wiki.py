@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 from datetime import datetime, date
 from pathlib import Path
 
@@ -52,6 +53,29 @@ SECTION_TITLES = {
 
 
 # ---------------------------------------------------------------------------
+# Atomic writes (C10)
+# ---------------------------------------------------------------------------
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    """Write text via mkstemp in the target dir + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
 # Paths & enable gate
 # ---------------------------------------------------------------------------
 
@@ -67,8 +91,18 @@ def consolidated_dir(persona_dir: Path) -> Path:
     return wiki_dir(persona_dir) / "consolidated"
 
 
+_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,80}")
+
+
 def pattern_path(persona_dir: Path, slug: str) -> Path:
-    return patterns_dir(persona_dir) / f"{slug}.md"
+    """Resolve a pattern page path, rejecting traversal/absolute/odd slugs."""
+    if not isinstance(slug, str) or not _SLUG_RE.fullmatch(slug):
+        raise SystemExit(f"invalid pattern slug: {slug!r}")
+    base = patterns_dir(persona_dir).resolve()
+    path = base / f"{slug}.md"
+    if not path.resolve().is_relative_to(base):
+        raise SystemExit(f"invalid pattern slug: {slug!r}")
+    return path
 
 
 # @spec WIKI-PAT-007
@@ -173,9 +207,7 @@ def write_pattern(persona_dir: Path, slug: str, title: str, body: str,
         body = f"# {title}\n\n" + body
     body += f"\nUpdated: {date.today().isoformat()}\n"
     _check_line_cap(body, _page_limit(persona_dir), slug)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write_text(path, body)
     return path
 
 
@@ -212,9 +244,7 @@ def update_pattern(persona_dir: Path, slug: str, *, add_resolution: str | None =
         content = _bump_updated(content)
 
     _check_line_cap(content, _page_limit(persona_dir), slug)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write_text(path, content)
     return path
 
 
@@ -234,9 +264,7 @@ def upsert_index_entry(persona_dir: Path, slug: str, one_liner: str) -> None:
     lines = [ln for ln in lines if slug not in ln or ln.startswith("- [")]
     if entry not in lines:
         lines.append(entry)
-    tmp = idx.with_suffix(idx.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, idx)
+    _atomic_write_text(idx, "\n".join(lines) + "\n")
 
 
 def remove_index_entry(persona_dir: Path, slug: str) -> None:
@@ -245,9 +273,7 @@ def remove_index_entry(persona_dir: Path, slug: str) -> None:
         return
     lines = [ln for ln in idx.read_text(encoding="utf-8").splitlines()
              if not ln.startswith(f"- [{slug}](patterns/")]
-    tmp = idx.with_suffix(idx.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, idx)
+    _atomic_write_text(idx, "\n".join(lines) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -478,9 +504,7 @@ def cmd_wiki_read(args):
 def cmd_wiki_compose(args):
     md = compose_context(_persona_dir())
     out = wiki_dir(_persona_dir()) / "context.md"
-    tmp = out.with_suffix(out.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(md, encoding="utf-8")
-    os.replace(tmp, out)
+    _atomic_write_text(out, md)
     print(f"Wrote {out} ({len(md)} chars)")
 
 
