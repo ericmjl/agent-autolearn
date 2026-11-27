@@ -9,7 +9,7 @@ const json = (status: number, body: unknown) =>
     headers: { "content-type": "application/json" },
   });
 
-const MIN_API_KEY_LENGTH = 16;
+const MIN_API_KEY_LENGTH = 32;
 
 /**
  * Extract and verify the Bearer token. Returns the authenticated user_id,
@@ -60,18 +60,16 @@ const register = httpAction(async (ctx, request) => {
   const existing = await ctx.runQuery(internal.sync.getUser, {
     user_id: userId,
   });
-  if (existing) {
-    return json(409, { error: "user already exists" });
+  if (!existing) {
+    const hash = await hashApiKey(apiKey);
+    await ctx.runMutation(internal.sync.createUser, {
+      user_id: userId,
+      api_key_hash: hash,
+    });
   }
-
-  const hash = await hashApiKey(apiKey);
-  const result = await ctx.runMutation(internal.sync.createUser, {
-    user_id: userId,
-    api_key_hash: hash,
-  });
-  if (!result.created) {
-    return json(409, { error: "user already exists" });
-  }
+  // Uniform reply: same status/body whether or not the key already existed,
+  // so registration is not an existence oracle. `user_id` is kept for
+  // existing Convex clients; the Fastify server returns only {ok:true}.
   return json(201, { ok: true, user_id: userId });
 });
 
@@ -111,6 +109,10 @@ const push = httpAction(async (ctx, request) => {
     machine_id: body.machine_id,
     files: body.files,
   });
+
+  if (result.error) {
+    return json(400, { error: result.error, reason: result.reason });
+  }
 
   return json(200, { ok: true, conflicts: result.conflicts });
 });

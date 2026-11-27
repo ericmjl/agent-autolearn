@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { openDb, type Db } from "./db";
 import { buildAuthHook } from "./auth";
+import { createLimiter, limiterCapacityFromEnv } from "./rate-limit";
 import registerRoute from "./routes/register";
 import pushRoute from "./routes/push";
 import pullRoute from "./routes/pull";
@@ -19,6 +20,8 @@ export interface BuildServerOpts {
   bodyLimit?: number;
 }
 
+const LIMIT_WINDOW_MS = 60_000;
+
 export async function buildServer(
   opts: BuildServerOpts = {},
 ): Promise<FastifyInstance> {
@@ -32,11 +35,21 @@ export async function buildServer(
 
   const app = Fastify({ logger: opts.logger ?? false, bodyLimit });
 
-  app.addHook("onRequest", buildAuthHook(db));
+  // In-process limiters (single-process deployment, see README).
+  const registerLimiter = createLimiter({
+    capacity: limiterCapacityFromEnv("AUTOLEARN_REGISTER_LIMIT", 10),
+    windowMs: LIMIT_WINDOW_MS,
+  });
+  const authFailLimiter = createLimiter({
+    capacity: limiterCapacityFromEnv("AUTOLEARN_AUTH_FAIL_LIMIT", 20),
+    windowMs: LIMIT_WINDOW_MS,
+  });
+
+  app.addHook("onRequest", buildAuthHook(db, authFailLimiter));
 
   app.get("/health", async () => ({ ok: true }));
 
-  await app.register(registerRoute, { db });
+  await app.register(registerRoute, { db, registerLimiter });
   await app.register(pushRoute, { db });
   await app.register(pullRoute, { db });
   await app.register(statusRoute, { db });
