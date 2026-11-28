@@ -69,9 +69,9 @@ bash agent-autolearn/install.sh
 
 ### What the installer does
 
-1. Copies `plugin/autolearn.js` (v1), `plugin/autolearn-v2.js` (v2), and `plugin/autolearn-core.mjs` (shared) to `~/.config/opencode/plugins/`, plus `plugin/autolearn-pi.ts` and the shared core to `~/.pi/agent/extensions/`
+1. Copies `plugin/autolearn.js` (v1) to `~/.config/opencode/plugins-v1/`, and `plugin/autolearn-v2.js` (v2) plus `plugin/autolearn-core.mjs` (shared) to `~/.config/opencode/plugins/`, plus `plugin/autolearn-pi.ts` and the shared core to `~/.pi/agent/extensions/`. The v1 shell stays outside `plugins/` because OpenCode v2 loads every `.js` in that directory as a v2 plugin and rejects the v1 export.
 2. Installs the single consolidated `autolearn` skill (reviewer/observer/curator references + both CLIs) to `~/.agents/skills/autolearn/`, replacing the three legacy skill dirs
-3. Patches `~/.config/opencode/opencode.json` to register the v1 plugin under `plugin`, the v2 plugin under `plugins`, the instructions entry, and the reviewer agent — both the V1 `agent.autolearn-reviewer.permission` object and the V2 `agents.autolearn-reviewer.permissions` array
+3. Patches `~/.config/opencode/opencode.json` to register the v1 plugin by path under `plugin`, the instructions entry, and the reviewer agent — both the V1 `agent.autolearn-reviewer.permission` object and the V2 `agents.autolearn-reviewer.permissions` array. The v2 shell needs no `plugins` entry: OpenCode v2 discovers `plugins/autolearn-v2.js` automatically, and the installer drops stale file-path registrations.
 4. Runs `autolearn.py init`, `retention score`, and `memory compose` to create and bootstrap `~/.autolearn/personas/default/`
 
 ### Verify
@@ -86,12 +86,11 @@ In pi, run `/autolearn-review` inside a session to force a review of the current
 
 ### Manual opencode.json config
 
-If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what the installer adds. The `plugin` key is read by v1 (v2 ignores-then-normalizes it); the `plugins` key is native v2 (v1 ignores unknown keys). One file serves both versions:
+If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what the installer adds. The `plugin` key is read by v1; v2 discovers `plugins/autolearn-v2.js` from the plugins directory on its own, so a `plugins` entry is not needed (a file path there only produces a "must be a directory" warning).
 
 ```json
 {
-  "plugin": ["./plugins/autolearn.js"],
-  "plugins": ["./plugins/autolearn-v2.js"],
+  "plugin": ["./plugins-v1/autolearn.js"],
   "instructions": ["~/.autolearn/personas/default/memory.context.md"],
   "agent": {
     "autolearn-reviewer": {
@@ -386,7 +385,7 @@ by every `curator run`, including runs that make no changes.
 
 ## Troubleshooting
 
-**`opencode2` logs a plugin warning for autolearn.js.** Under v2, a warning like `failed to load plugin .../plugins/autolearn.js ... Expected object at ["default"]` appears once per service start. This is expected: v2 normalizes the v1 `plugin` key and cannot load v1-style plugins, so it skips the v1 shell and loads `./plugins/autolearn-v2.js` from the `plugins` key instead. Verify with `opencode2 plugin list` — the `autolearn-v2.js` entry must not be `(failed)`. Once you retire v1, remove the `plugin` entry from `opencode.json` to silence the warning.
+**`opencode2` reports a server plugin error for autolearn.js.** Installs made before the layout split placed the v1 shell in `~/.config/opencode/plugins/`, where OpenCode v2 loads every `.js` file as a v2 plugin and rejects the v1 function export (`Plugin must export a default definition with an id and an effect or setup function`). Re-run `install.sh`: it moves the v1 shell to `~/.config/opencode/plugins-v1/`, removes the stale copy from `plugins/`, and registers only the v1 path in `plugin`. The v2 shell is discovered from `plugins/autolearn-v2.js`.
 
 **Reviews silently failing.** When a threshold- or idle-triggered review fails to spawn, the adapter saves the formatted review (context + conversation) to `~/.autolearn/review-failed-{timestamp}.md`. List recent failures with `ls ~/.autolearn/review-failed-*.md`. The error itself is logged to `~/.autolearn/debug.log` (when `AUTOLEARN_DEBUG=1` is set) and to stderr — read the most recent failure file to see which conversation triggered it.
 
@@ -423,9 +422,9 @@ There is no automated uninstaller. To remove manually:
 
 ```bash
 # Remove adapters and installed skill
-rm ~/.config/opencode/plugins/autolearn.js \
-   ~/.config/opencode/plugins/autolearn-v2.js \
+rm ~/.config/opencode/plugins/autolearn-v2.js \
    ~/.config/opencode/plugins/autolearn-core.mjs \
+   ~/.config/opencode/plugins-v1/autolearn.js \
    ~/.pi/agent/extensions/autolearn-pi.ts \
    ~/.pi/agent/extensions/autolearn-core.mjs
 rm -rf ~/.agents/skills/autolearn

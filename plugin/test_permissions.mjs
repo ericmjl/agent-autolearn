@@ -15,10 +15,10 @@
  * the CLI path, nor `git`/`bash -c`.
  */
 
-import { mkdtempSync, readFileSync, rmSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
-import { fileURLToPath } from "url"
+import { fileURLToPath, pathToFileURL } from "url"
 import { spawnSync } from "child_process"
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url))
@@ -80,6 +80,16 @@ function decideV2Resource(permissions, action, resource) {
 }
 
 console.log("Installing into a scratch HOME")
+const pluginDir = join(HOME, ".config/opencode/plugins")
+mkdirSync(pluginDir, { recursive: true })
+writeFileSync(join(pluginDir, "autolearn.js"), "// stale v1 shell from an older install\n")
+writeFileSync(
+  join(HOME, ".config/opencode/opencode.json"),
+  JSON.stringify({
+    plugin: ["./plugins/autolearn.js"],
+    plugins: ["./plugins/autolearn-v2.js", "opencode-mem@2.44.0"],
+  }) + "\n",
+)
 const child = spawnSync("bash", ["install.sh"], {
   cwd: repoRoot,
   env: (() => {
@@ -173,6 +183,24 @@ ok(decideV2Resource(v2, "edit", storeSkill) === "allow", "V2 allows edits under 
 ok(decideV2Resource(v2, "edit", installedCliTilde) === "deny", "V2 denies edits to the installed CLI")
 ok(decideV2Resource(v2, "edit", installedCli) === "deny", "V2 denies edits to the absolute installed CLI")
 ok(decideV1Resource(v1.external_directory, installedCliTilde) === "allow", "V1 still allows read access to the skill tree")
+
+console.log("Install layout")
+const v1Dir = join(HOME, ".config/opencode/plugins-v1")
+ok(existsSync(join(v1Dir, "autolearn.js")), "v1 shell installed outside the discovery directory")
+ok(!existsSync(join(pluginDir, "autolearn.js")), "stale v1 shell removed from the discovery directory")
+ok(existsSync(join(pluginDir, "autolearn-v2.js")), "v2 shell installed in the discovery directory")
+const pluginEntries = Array.isArray(config?.plugin) ? config.plugin : [config?.plugin]
+const pluginEntriesV2 = Array.isArray(config?.plugins) ? config.plugins : [config?.plugins]
+ok(pluginEntries.includes("./plugins-v1/autolearn.js"), "v1 registered by its new path")
+ok(!pluginEntries.includes("./plugins/autolearn.js"), "legacy v1 registration removed")
+ok(!pluginEntriesV2.includes("./plugins/autolearn-v2.js"), "legacy v2 file registration removed")
+ok(pluginEntriesV2.includes("opencode-mem@2.44.0"), "unrelated plugin registration preserved")
+const v2Module = await import(pathToFileURL(join(repoRoot, "plugin/autolearn-v2.js")).href)
+const v2Definition = v2Module.default
+ok(v2Definition && typeof v2Definition === "object", "v2 shell default export is an object")
+ok(typeof v2Definition?.id === "string" && v2Definition.id.length > 0, "v2 shell exports an id")
+ok(typeof v2Definition?.setup === "function" || typeof v2Definition?.effect === "function",
+  "v2 shell exports setup or effect")
 
 console.log(`\n${passed} passed, ${failed} failed`)
 rmSync(HOME, { recursive: true, force: true })

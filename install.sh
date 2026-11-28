@@ -24,6 +24,7 @@ if [[ ! -f "$REPO_DIR/plugin/autolearn.js" ]]; then
 fi
 
 PLUGIN_DIR="$HOME/.config/opencode/plugins"
+PLUGIN_V1_DIR="$HOME/.config/opencode/plugins-v1"
 PI_EXT_DIR="$HOME/.pi/agent/extensions"
 SKILLS_DIR="$HOME/.agents/skills"
 OPENCODE_JSON="$HOME/.config/opencode/opencode.json"
@@ -32,18 +33,20 @@ echo "agent-autolearn installer"
 echo "========================"
 echo ""
 
-# 1. Copy plugins/extensions. The core uses a .mjs extension so OpenCode v2's
-# plugins/ auto-discovery and pi's extensions/ discovery do not try to load
-# it as a plugin (both only discover .js/.ts files).
+# 1. Copy plugins/extensions. OpenCode v2 auto-discovers every .js file in
+# ~/.config/opencode/plugins/ and requires the v2 definition shape, so the v1
+# shell lives in a sibling directory and is registered by path for v1 only.
+# The core uses a .mjs extension so OpenCode v2's plugins/ auto-discovery and
+# pi's extensions/ discovery do not try to load it (both only discover
+# .js/.ts files).
 echo "[1/5] Installing plugins/extensions..."
-mkdir -p "$PLUGIN_DIR"
-cp "$REPO_DIR/plugin/autolearn.js" "$PLUGIN_DIR/"
+mkdir -p "$PLUGIN_DIR" "$PLUGIN_V1_DIR"
+cp "$REPO_DIR/plugin/autolearn.js" "$PLUGIN_V1_DIR/"
 cp "$REPO_DIR/plugin/autolearn-v2.js" "$PLUGIN_DIR/"
 cp "$REPO_DIR/plugin/autolearn-core.mjs" "$PLUGIN_DIR/"
-# Remove any stray pre-.mjs core copy from earlier installs (the .js name
-# would be picked up by OpenCode v2's plugins/ auto-discovery and fail
-# schema validation with a warning).
-rm -f "$PLUGIN_DIR/autolearn-core.js"
+# Remove a v1 shell left in the discovery directory by older installs: v2
+# loads it, fails v2 schema validation, and reports a server plugin error.
+rm -f "$PLUGIN_DIR/autolearn.js" "$PLUGIN_DIR/autolearn-core.js"
 
 # pi extension (both files land in the extensions dir; the core's .mjs name
 # keeps pi's discovery from loading it as an extension, while the shell's
@@ -96,15 +99,33 @@ def ensure_entry(key, entry):
     data[key] = current
 
 
-# plugin — v1 shell (read by OpenCode v1 via the 'plugin' key; OpenCode v2
-# normalizes the same key, where the v1 function export is expected to fail
-# schema validation with a warning — harmless, the v2 entry below is what
-# v2 actually loads).
-ensure_entry("plugin", "./plugins/autolearn.js")
+def drop_entries(key, entries):
+    """Remove a stale registration while preserving the remaining order."""
+    current = data.get(key)
+    if current is None:
+        return
+    items = current if isinstance(current, list) else [current]
+    data[key] = [item for item in items if item not in entries]
 
-# plugins — v2 shell (native v2 key; OpenCode v1 ignores unknown top-level
-# keys, so both versions can share this file).
-ensure_entry("plugins", "./plugins/autolearn-v2.js")
+
+home_plugins = os.path.expanduser("~/.config/opencode/plugins")
+# plugin — v1 shell, registered by path. It must live outside plugins/ because
+# OpenCode v2 treats every .js there as a v2 plugin and rejects the v1 export.
+drop_entries("plugin", {
+    "./plugins/autolearn.js",
+    "~/.config/opencode/plugins/autolearn.js",
+    os.path.join(home_plugins, "autolearn.js"),
+})
+ensure_entry("plugin", "./plugins-v1/autolearn.js")
+
+# plugins — v2 shell is discovered from plugins/ automatically. A file path in
+# `plugins` is not loadable by v2 (it reports "must be a directory"), so drop
+# the legacy registration instead of leaving a warning on every start.
+drop_entries("plugins", {
+    "./plugins/autolearn-v2.js",
+    "~/.config/opencode/plugins/autolearn-v2.js",
+    os.path.join(home_plugins, "autolearn-v2.js"),
+})
 
 # instructions — point at the generated context view (Memory Insight);
 # strip any superseded memory.md paths (persona + flat-layout).
@@ -270,9 +291,10 @@ fi
 # 5. Verify
 echo "[5/5] Verifying..."
 OK=true
-[[ -f "$PLUGIN_DIR/autolearn.js" ]] || { echo "  MISSING: $PLUGIN_DIR/autolearn.js"; OK=false; }
+[[ -f "$PLUGIN_V1_DIR/autolearn.js" ]] || { echo "  MISSING: $PLUGIN_V1_DIR/autolearn.js"; OK=false; }
 [[ -f "$PLUGIN_DIR/autolearn-v2.js" ]] || { echo "  MISSING: $PLUGIN_DIR/autolearn-v2.js"; OK=false; }
 [[ -f "$PLUGIN_DIR/autolearn-core.mjs" ]] || { echo "  MISSING: $PLUGIN_DIR/autolearn-core.mjs"; OK=false; }
+[[ ! -f "$PLUGIN_DIR/autolearn.js" ]] || { echo "  STALE: $PLUGIN_DIR/autolearn.js would fail OpenCode v2 plugin validation"; OK=false; }
 [[ -f "$PI_EXT_DIR/autolearn-pi.ts" ]] || { echo "  MISSING: $PI_EXT_DIR/autolearn-pi.ts"; OK=false; }
 [[ -f "$PI_EXT_DIR/autolearn-core.mjs" ]] || { echo "  MISSING: $PI_EXT_DIR/autolearn-core.mjs"; OK=false; }
 [[ -f "$SKILLS_DIR/autolearn/SKILL.md" ]] || { echo "  MISSING: skills/autolearn"; OK=false; }
