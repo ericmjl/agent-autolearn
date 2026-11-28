@@ -13,9 +13,12 @@
  *   AUTOLEARN_DEBUG    - Set to "1" for debug logging
  */
 
-import { writeFileSync } from "fs"
 import { join } from "path"
 import * as core from "./autolearn-core.mjs"
+
+// Module-level (process-global) guard: OpenCode re-imports plugins on reload,
+// so the beforeExit listener must be registered at most once per process.
+const flushKey = Symbol.for("opencode:autolearn:beforeExit")
 
 // @spec CM-GUARD-001
 export const AutolearnPlugin = async (ctx) => {
@@ -26,7 +29,12 @@ export const AutolearnPlugin = async (ctx) => {
   }
 
   const { client, directory, worktree } = ctx
-  core.ensureStore()
+  try {
+    if (core.ensureStore() === false) return {}
+  } catch (err) {
+    core.dbg("store init failed", err?.message)
+    return {}
+  }
 
   // @spec CM-GUARD-002
   // Keyed by directory: opencode loads the plugin once per directory in a
@@ -112,7 +120,7 @@ export const AutolearnPlugin = async (ctx) => {
       core.dbg("REVIEW SPAWN FAILED", err.message)
       console.error("[autolearn] Review spawn failed:", err.message)
       const fallback = join(core.AL_HOME, `review-failed-${Date.now()}.md`)
-      writeFileSync(fallback, reviewMd)
+      core.atomicWrite(fallback, reviewMd)
     } finally {
       // @spec CM-RS-005
       reviewInProgress = false
@@ -144,23 +152,15 @@ export const AutolearnPlugin = async (ctx) => {
   }
 
   // @spec CM-RS-016
-  process.on("beforeExit", () => {
-    core.dbg("beforeExit — spawning exit review")
-    spawnExitReview()
-  })
-
-  // @spec CM-RS-017
-  let exitHandlersInstalled = false
-  if (!exitHandlersInstalled) {
-    exitHandlersInstalled = true
-    const signals = ["SIGINT", "SIGTERM"]
-    for (const sig of signals) {
-      process.on(sig, () => {
-        core.dbg(`${sig} received — spawning exit review`)
-        spawnExitReview()
-        process.exit(0)
-      })
-    }
+  // Only beforeExit: signal handlers that spawned a review and then forced
+  // shutdown raced the harness's own teardown and could stack on reload.
+  // The wrapper's gates keep any extra flush safe.
+  if (!globalThis[flushKey]) {
+    globalThis[flushKey] = true
+    process.on("beforeExit", () => {
+      core.dbg("beforeExit — spawning exit review")
+      spawnExitReview()
+    })
   }
 
   return {
@@ -191,7 +191,7 @@ export const AutolearnPlugin = async (ctx) => {
             const text = messageTexts.get(msgId) || ""
             if (text && role === "assistant") {
               // @spec CM-TC-005, CM-TC-001
-              const content = core.redact(core.truncate(text, 2000))
+              const content = core.truncate(core.redact(text), 2000)
               // @spec CM-TC-005, CM-TC-001 (assistant text buffered; kept
               // as an observability counter only — the threshold unit is
               // USER messages)
@@ -214,7 +214,7 @@ export const AutolearnPlugin = async (ctx) => {
               }
             } else if (text && role === "user") {
               // @spec CM-TC-004
-              const content = core.redact(core.truncate(text, 1000))
+              const content = core.truncate(core.redact(text), 1000)
               // @spec CM-BUF-001
               buffer.push({ role: "user", content, timestamp: new Date().toISOString() })
               // @spec CM-TC-007 (v1: the threshold unit is USER messages)

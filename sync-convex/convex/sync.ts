@@ -2,6 +2,44 @@ import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
 
 // ===========================================================================
+// Wire limits mirrored from the Fastify server (contracts.md C11)
+//
+// These are the subset that fits Convex's document model: file-count cap, key
+// allowlist, and integer `updated_at`. Rate limiting and the per-user byte
+// quota are NOT mirrored here — see README "Divergence from the Fastify
+// server".
+// ===========================================================================
+
+export const SYNC_FILE_KEYS = [
+  "memories.jsonl",
+  "topics.jsonl",
+  "candidates.jsonl",
+  "memory.context.md",
+  "memory.md",
+  "user-profile.md",
+  "observations.jsonl",
+  "config.yaml",
+] as const;
+
+export const MAX_FILES = 32;
+
+const ALLOWED_FILE_KEYS: ReadonlySet<string> = new Set(SYNC_FILE_KEYS);
+
+/** Returns a rejection reason, or null when the batch is acceptable. */
+export function invalidPushReason(
+  files: Array<{ key: string; updated_at: number }>,
+): string | null {
+  if (files.length > MAX_FILES) return "too many files";
+  for (const f of files) {
+    if (!ALLOWED_FILE_KEYS.has(f.key)) return "key is not an allowed sync file";
+    if (!Number.isInteger(f.updated_at) || f.updated_at < 0) {
+      return "updated_at must be a non-negative integer";
+    }
+  }
+  return null;
+}
+
+// ===========================================================================
 // User registration
 // ===========================================================================
 
@@ -55,6 +93,12 @@ export const pushFiles = internalMutation({
     ),
   },
   handler: async (ctx, { user_id, persona_id, machine_id, files }) => {
+    const invalidReason = invalidPushReason(files);
+    if (invalidReason) {
+      // Reject before touching the store: no partial writes.
+      return { conflicts: [], error: "invalid file", reason: invalidReason };
+    }
+
     const conflicts: Array<{
       key: string;
       remote_updated_at: number;
@@ -104,7 +148,7 @@ export const pushFiles = internalMutation({
       }
     }
 
-    return { conflicts };
+    return { conflicts, error: null, reason: null };
   },
 });
 

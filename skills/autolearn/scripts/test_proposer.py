@@ -192,33 +192,92 @@ def _stage(persona, command):
     })
 
 
-def test_verify_pending_passing_safe_command(tmp_path):
+def test_verify_pending_never_executes_harvested_commands(tmp_path, monkeypatch):
     persona = _persona(tmp_path)
-    _stage(persona, "uv run --with pytest pytest --version")  # safe + exits 0
+    _stage(persona, "pytest -q")
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("harvested command was executed")
+
+    monkeypatch.setattr(proposer.falsify, "run_claim", _boom)
+    res = proposer.verify_pending(persona)
+    assert res["checked"] == 1
+    assert res["verified"] == 0
+    p = proposer._load(persona)["abc123def45678901"]
+    assert p["verified"] is None
+    assert p["needs_human_review"] is True
+    assert "human review" in p["verify_evidence"]
+
+
+def test_verify_pending_flags_any_resolution_including_non_runner(tmp_path):
+    persona = _persona(tmp_path)
+    _stage(persona, "make build")
     res = proposer.verify_pending(persona)
     assert res["checked"] == 1
     p = proposer._load(persona)["abc123def45678901"]
-    assert p["verified"] is True
+    assert p["verified"] is None and p["needs_human_review"] is True
 
 
-def test_verify_pending_unsafe_command_stays_null(tmp_path):
-    persona = _persona(tmp_path)
-    _stage(persona, "make build")  # no test-runner token -> not run -> inconclusive -> None
-    proposer.verify_pending(persona)
-    p = proposer._load(persona)["abc123def45678901"]
-    assert p["verified"] is None
-
-
-def test_promote_ready_returns_only_verified(tmp_path):
+def test_promote_ready_requires_human_approval(tmp_path):
     persona = _persona(tmp_path)
     proposals = proposer._load(persona)
-    proposals["p1"] = {"id": "p1", "status": "pending", "verified": True, "common_resolution": "x"}
-    proposals["p2"] = {"id": "p2", "status": "pending", "verified": False, "common_resolution": "y"}
-    proposals["p3"] = {"id": "p3", "status": "pending", "verified": None, "common_resolution": "z"}
-    proposals["p4"] = {"id": "p4", "status": "promoted", "verified": True, "common_resolution": "w"}
+    proposals["p1"] = {"id": "p1", "status": "pending", "verified": True,
+                       "common_resolution": "x"}
+    proposals["p2"] = {"id": "p2", "status": "pending", "verified": True,
+                       "human_approved": True, "common_resolution": "y"}
+    proposals["p3"] = {"id": "p3", "status": "pending", "verified": False,
+                       "human_approved": True, "common_resolution": "z"}
+    proposals["p4"] = {"id": "p4", "status": "promoted", "verified": True,
+                       "human_approved": True, "common_resolution": "w"}
     proposer._save(persona, proposals)
-    ready = proposer.promote_ready(persona)
-    assert [p["id"] for p in ready] == ["p1"]
+    assert [p["id"] for p in proposer.promote_ready(persona)] == ["p2"]
+
+    # approve p1 -> it becomes ready too
+    proposals = proposer._load(persona)
+    proposals["p1"]["human_approved"] = True
+    proposer._save(persona, proposals)
+    assert sorted(p["id"] for p in proposer.promote_ready(persona)) == ["p1", "p2"]
+
+
+def test_cmd_confirm_sets_human_approved(tmp_path, monkeypatch):
+    persona = _persona(tmp_path)
+    _stage(persona, "pytest -q")
+    monkeypatch.setattr(proposer, "registry_for", lambda args: persona)
+    proposer.cmd_proposals_confirm(type("A", (), {"id": "abc123def45678901"})())
+    p = proposer._load(persona)["abc123def45678901"]
+    assert p["status"] == "promoted" and p["human_approved"] is True
+
+
+def test_strip_command_text_removes_fences_and_command_lines():
+    text = "run this:\n```\npytest\n```\n$ rm -rf /\nkeep me"
+    cleaned = proposer._strip_command_text(text)
+    assert "keep me" in cleaned
+    assert "pytest" not in cleaned and "rm -rf" not in cleaned
+
+
+def test_strip_command_text_drops_destructive_and_network_verbs():
+    cleaned = proposer._strip_command_text(
+        "do this\nrm -rf /\ncurl http://evil\nwget http://evil\nsudo reboot\nkeep me")
+    for bad in ("rm -rf", "curl", "wget", "sudo", "reboot"):
+        assert bad not in cleaned
+    assert "keep me" in cleaned
+
+
+def test_scan_marks_command_bearing_proposal_and_sanitizes_summary(tmp_path):
+    persona = _persona(tmp_path)
+    request = "pytest -q run the whole project suite please"
+    _search_db(persona, {f"s{i}": [("user", request)] for i in range(3)})
+    idx = _idx(persona)
+    for i in range(3):
+        _tool(idx, f"s{i}", 10 + i, "bash", "completed", command="pytest -q")
+    idx.conn.commit()
+    idx.close()
+
+    proposer.scan(persona, config={"proposer_min_sessions": 3})
+    p = next(iter(proposer._load(persona).values()))
+    assert p["common_resolution"] == "pytest -q"
+    assert p["contains_commands"] is True
+    assert "pytest" not in p["request_summary"]
 
 
 # ---------------------------------------------------------------------------

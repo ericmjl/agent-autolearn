@@ -15,6 +15,8 @@ from __future__ import annotations
 import base64
 import os
 import sys
+
+import pytest
 from pathlib import Path
 
 # Make sync_crypto.py importable when run via uv run / pytest.
@@ -257,3 +259,52 @@ def test_full_pipeline_round_trip():
 
     assert file_key == file_key2
     assert sc.decrypt(file_key2, record["nonce"], record["ciphertext"]) == plaintext
+
+
+# --- AAD binding (C5) --------------------------------------------------
+
+def test_sync_aad_layout_is_nul_separated():
+    assert sc.sync_aad("persona-id", "memory.md", 1700000000) == \
+        b"persona-id\x00memory.md\x001700000000"
+
+
+def test_aad_round_trip():
+    key = sc.derive_master_key("pw", b"\x00" * 32)
+    aad = sc.sync_aad("persona-id", "memory.md", 42)
+    record = sc.encrypt(key, b"top secret", associated_data=aad)
+    assert sc.decrypt(
+        key, record["nonce"], record["ciphertext"], associated_data=aad
+    ) == b"top secret"
+
+
+def test_aad_wrong_persona_fails():
+    key = sc.derive_master_key("pw", b"\x00" * 32)
+    record = sc.encrypt(key, b"data", associated_data=sc.sync_aad("alice", "memory.md", 7))
+    with pytest.raises(sc.TamperError):
+        sc.decrypt(key, record["nonce"], record["ciphertext"],
+                   associated_data=sc.sync_aad("bob", "memory.md", 7))
+
+
+def test_aad_wrong_file_key_fails():
+    key = sc.derive_master_key("pw", b"\x00" * 32)
+    record = sc.encrypt(key, b"data", associated_data=sc.sync_aad("p", "memory.md", 7))
+    with pytest.raises(sc.TamperError):
+        sc.decrypt(key, record["nonce"], record["ciphertext"],
+                   associated_data=sc.sync_aad("p", "config.yaml", 7))
+
+
+def test_aad_wrong_updated_at_fails():
+    key = sc.derive_master_key("pw", b"\x00" * 32)
+    record = sc.encrypt(key, b"data", associated_data=sc.sync_aad("p", "memory.md", 7))
+    with pytest.raises(sc.TamperError):
+        sc.decrypt(key, record["nonce"], record["ciphertext"],
+                   associated_data=sc.sync_aad("p", "memory.md", 8))
+
+
+def test_legacy_blob_without_aad_rejected_when_aad_required():
+    """Pre-upgrade blobs (no AAD) must fail once the AAD is supplied."""
+    key = sc.derive_master_key("pw", b"\x00" * 32)
+    record = sc.encrypt(key, b"legacy")
+    with pytest.raises(sc.TamperError):
+        sc.decrypt(key, record["nonce"], record["ciphertext"],
+                   associated_data=sc.sync_aad("p", "memory.md", 1))

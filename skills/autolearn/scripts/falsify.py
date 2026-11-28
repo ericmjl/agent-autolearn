@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -36,11 +37,16 @@ DEFAULT_CONFIG = {
 
 VERDICTS_FILE = "verdicts.json"
 
-# Safe-subset policy for a declared claim (CP-FAL-003). A declared claim must
-# be a test-runner invocation; arbitrary code execution / network / destructive
-# verbs are refused and the claim comes back inconclusive rather than executed.
+# Single source of truth for the runner allowlist lives in outcomes.py; these
+# names are re-exported for callers/tests that referenced them historically.
 SAFE_DECLARED_TOKENS = outcomes.SAFE_DECLARED_TOKENS
 SAFE_DECLARED_DENY = outcomes.SAFE_DECLARED_DENY
+RUNNER_ALLOWLIST = outcomes.SAFE_DECLARED_TOKENS
+_strip_wrappers = outcomes.strip_command_wrappers
+_runner_ok = outcomes.runner_ok
+
+# C4: a declared claim is a test-runner argv; it never needs shell syntax.
+_REJECT_CHARS = frozenset(";|&$<>`\n\r")
 
 _TEST_CMD = "uv run --with pytest pytest scripts/ -q"
 
@@ -64,7 +70,13 @@ def _read_frontmatter_verify(skill_md: Path) -> dict | None:
     m = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", text, re.DOTALL)
     if not m:
         return None
-    fm = m.group(1)
+    try:
+        return _parse_verify_block(m.group(1))
+    except (ValueError, IndexError, TypeError, AttributeError):
+        return None  # unparsable verify: block -> absent claim, never raise
+
+
+def _parse_verify_block(fm: str) -> dict | None:
     # locate a top-level `verify:` block
     i = fm.find("\nverify:")
     if i < 0 and fm.startswith("verify:"):
@@ -118,32 +130,59 @@ def claims_of(skill_dir: Path) -> list[dict]:
     return claims
 
 
+def parse_declared_command(command: str) -> tuple[list[str], str | None]:
+    """C4: validate a declared claim and return the argv to execute.
+
+    Returns ``(argv_full, None)`` on success — the *full* original argv, so
+    wrappers like ``uv run --with pytest`` still resolve dependencies.
+    Returns ``([], reason)`` on rejection; nothing is spawned.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return [], "empty command"
+    present = sorted({ch for ch in command if ch in _REJECT_CHARS})
+    if present:
+        rendered = " ".join(repr(ch) for ch in present)
+        return [], f"forbidden shell character(s) {rendered}"
+    try:
+        argv = shlex.split(command, posix=True)
+    except ValueError as exc:
+        return [], f"unparsable command: {exc}"
+    if not argv:
+        return [], "empty command"
+    check_argv = outcomes.strip_command_wrappers(command)
+    if not check_argv:
+        return [], "empty command"
+    if not outcomes.runner_ok(check_argv):
+        return [], "not a test-runner invocation"
+    return argv, None
+
+
 def _is_safe_declared(command: str) -> bool:
-    """A declared verify command is safe iff it is a test-runner invocation and
-    contains no arbitrary-exec / network / destructive tokens (CP-FAL-003)."""
-    c = command.strip()
-    if SAFE_DECLARED_DENY.search(c):
-        return False
-    return any(tok in c for tok in SAFE_DECLARED_TOKENS)
+    """Compatibility wrapper: True iff ``parse_declared_command`` accepts it."""
+    return parse_declared_command(command)[1] is None
 
 
 # @spec CP-FAL-002, CP-FAL-003
 def run_claim(claim: dict, *, cwd: Path, timeout: int) -> dict:
-    """Execute one claim. Returns {verdict, evidence, method}."""
+    """Execute one claim. Returns {verdict, evidence, method}.
+
+    Declared claims run as an argv list with ``shell=False``. A rejected claim
+    returns an inconclusive verdict *before* any subprocess is created.
+    """
     method = claim["method"]
     if method == "test-suite":
-        cmd = _TEST_CMD
+        argv = shlex.split(_TEST_CMD)
     elif method == "declared":
-        cmd = claim["command"]
-        if not _is_safe_declared(cmd):
+        argv, reason = parse_declared_command(claim.get("command", ""))
+        if reason is not None:
             return {"verdict": "inconclusive", "method": method,
-                    "evidence": "declared command outside safe subset; not executed"}
+                    "evidence": f"declared command rejected: {reason}"}
     else:
         return {"verdict": "inconclusive", "method": method, "evidence": "unknown method"}
 
     try:
         proc = subprocess.run(
-            cmd, shell=True, cwd=str(cwd), timeout=timeout,
+            argv, shell=False, cwd=str(cwd), timeout=timeout,
             capture_output=True, text=True,
         )
     except subprocess.TimeoutExpired:

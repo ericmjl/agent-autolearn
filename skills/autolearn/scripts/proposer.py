@@ -8,9 +8,11 @@ auto-promotes to a skill only when its common resolution passes falsification
 ``is_recurrent`` so myopic per-session creation can no longer happen.
 
 Reuses the Certified Procedures substrate: ``outcomes`` (tool calls + recent
-sessions), ``shortcuts`` (golden commands), ``falsify`` (verify the resolution),
-``shift`` (topic signatures). Opens ``search.db`` read-only for user-message
-text. No ``autolearn.py`` import.
+sessions), ``shortcuts`` (golden commands), ``shift`` (topic signatures).
+``falsify`` remains importable for callers, but the proposer NEVER executes a
+harvested command: verification is a human-review step and promotion requires
+``verified is True`` AND ``human_approved is True``. Opens ``search.db``
+read-only for user-message text. No ``autolearn.py`` import.
 
 Spec: docs/designs/long-horizon-skills/LLD.md.
 """
@@ -19,6 +21,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -201,13 +204,50 @@ def _proposal_id(sig: str) -> str:
 
 
 def _modal_command(commands: list[str]) -> str | None:
-    """Most frequent command in a cluster (ties: first). None if empty."""
+    """Most frequent command in a cluster (ties: first). None if empty.
+
+    Display/evidence only — harvested commands are NEVER executed. Verification
+    is a human-review step (``verify_pending`` marks ``needs_human_review``).
+    """
     if not commands:
         return None
     counts: dict[str, int] = {}
     for c in commands:
         counts[c] = counts.get(c, 0) + 1
     return max(commands, key=lambda c: counts[c])
+
+
+# Tokens that start a command line rather than prose. Any line beginning with
+# one of these is dropped from auto-generated summaries.
+_RUNNER_TOKENS = frozenset({
+    "pytest", "py.test", "tox", "nox", "unittest", "vitest", "jest", "mocha",
+    "npm", "yarn", "pnpm", "bun", "npx", "uv", "poetry", "pixi", "go",
+    "cargo", "dotnet", "mvn", "gradle", "python", "python3", "make", "bash",
+    "sh", "zsh", "fish",
+    # destructive / network verbs: a harvested line starting with one of these
+    # must never be echoed into a summary or skill text.
+    "rm", "curl", "wget", "nc", "dd", "sudo", "chmod", "chown", "kill",
+    "shutdown", "mkfs",
+})
+
+
+def _strip_command_text(text: str) -> str:
+    """Remove fenced blocks and command lines from a harvested summary.
+
+    Summaries feed skill names/descriptions, so a command that leaked into a
+    user message must not become prose instructions there.
+    """
+    text = re.sub(r"```.*?```", " ", text or "", flags=re.DOTALL)
+    kept: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("$ "):
+            continue
+        first = stripped.split()[0]
+        if first in _RUNNER_TOKENS:
+            continue
+        kept.append(stripped)
+    return " ".join(" ".join(kept).split())
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +311,7 @@ def scan(persona_dir: Path, *, config: dict | None = None) -> dict:
         rec = {
             "id": pid,
             "request_signature": pid,
-            "request_summary": summaries[0] if summaries else "",
+            "request_summary": _strip_command_text(summaries[0]) if summaries else "",
             "common_resolution": _modal_command(resolutions),
             "session_ids": session_ids,
             "sessions_count": len(cluster),
@@ -283,6 +323,7 @@ def scan(persona_dir: Path, *, config: dict | None = None) -> dict:
             "promoted_skill": existing.get("promoted_skill") if existing else None,
             "updated_at": today,
         }
+        rec["contains_commands"] = bool(rec.get("common_resolution"))
         if existing:
             rec["first_seen"] = existing.get("first_seen", today)
             updated += 1
@@ -300,42 +341,40 @@ def scan(persona_dir: Path, *, config: dict | None = None) -> dict:
 
 # @spec LH-PROP-002
 def verify_pending(persona_dir: Path, *, config: dict | None = None) -> dict:
-    """Run falsify on each *unverified* pending proposal's common_resolution.
+    """Flag pending proposals for human review; never execute harvested commands.
 
-    Only proposals with ``verified is None`` are processed, so frequent scans
-    stay cheap (known-pass proposals are promoted; known-fail proposals are not
-    re-run). verified = True only on a clean pass; False on fail; null on
-    inconclusive / unsafe (stays pending). Auto-promotion consumes verified=True.
+    A ``common_resolution`` is machine-harvested text from past sessions, not an
+    authored claim, so it is NEVER run. ``verified`` stays ``None`` (never True
+    without human approval) and ``needs_human_review`` records why. Auto-
+    promotion consumes ``verified is True`` *and* ``human_approved is True``.
     """
-    cfg = {**DEFAULT_CONFIG, **(config or {})}
     proposals = _load(persona_dir)
     checked = 0
     for pid, p in proposals.items():
         if p.get("status") != "pending":
             continue
         if p.get("verified") is not None:
-            continue  # already verified — skip (keeps frequent scans cheap)
-        cmd = p.get("common_resolution")
-        if not cmd:
+            continue  # already decided — skip (keeps frequent scans cheap)
+        if not p.get("common_resolution"):
             p["verified"] = None
             continue
         checked += 1
-        claim = {"method": "declared", "command": cmd, "expect_exit": 0}
-        res = falsify.run_claim(claim, cwd=Path(persona_dir),
-                                timeout=int(cfg["proposer_verify_timeout_s"]))
-        v = res.get("verdict")
-        p["verified"] = True if v == "pass" else (False if v == "fail" else None)
-        p["verify_evidence"] = res.get("evidence", "")
+        p["verified"] = None
+        p["needs_human_review"] = True
+        p["verify_evidence"] = "harvested command; human review required"
     _save(persona_dir, proposals)
-    return {"checked": checked, "verified": sum(1 for p in proposals.values() if p.get("verified") is True)}
+    return {"checked": checked,
+            "verified": sum(1 for p in proposals.values() if p.get("verified") is True)}
 
 
 # @spec LH-PROP-003
 def promote_ready(persona_dir: Path) -> list[dict]:
-    """Pending proposals with verified == True — candidates for auto-promotion."""
+    """Pending proposals that are verified AND human-approved."""
     proposals = _load(persona_dir)
     return [p for p in proposals.values()
-            if p.get("status") == "pending" and p.get("verified") is True]
+            if p.get("status") == "pending"
+            and p.get("verified") is True
+            and p.get("human_approved") is True]
 
 
 # @spec LH-PROP-004
@@ -405,7 +444,8 @@ def cmd_proposals_scan(args):
           f"{summary['new']} new proposals, {summary['updated']} updated "
           f"({summary['proposals_total']} total).")
     res = verify_pending(persona_dir)
-    print(f"Verified {res['checked']} proposals: {res['verified']} passed (auto-promote-ready).")
+    print(f"Flagged {res['checked']} proposals for human review: "
+          f"{res['verified']} approved/passed.")
 
 
 def cmd_proposals_recurrence(args):
@@ -417,7 +457,7 @@ def cmd_proposals_recurrence(args):
 
 
 def cmd_proposals_confirm(args):
-    """Manually force-promote a proposal (bypasses verification)."""
+    """Manually force-promote a proposal — the explicit human approval step."""
     persona_dir = registry_for(args)
     proposals = _load(persona_dir)
     pid = getattr(args, "id", "")
@@ -427,8 +467,9 @@ def cmd_proposals_confirm(args):
         return
     p["status"] = "promoted"
     p["verified"] = True
+    p["human_approved"] = True
     _save(persona_dir, proposals)
-    print(f"Proposal {pid} marked promoted (manual). Create the skill via `skill create`.")
+    print(f"Proposal {pid} marked promoted (manual approval). Create the skill via `skill create`.")
 
 
 def cmd_proposals_dismiss(args):

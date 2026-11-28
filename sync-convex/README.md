@@ -38,7 +38,7 @@ Convex assigns a deployment URL like `https://your-project-123.convex.site`. Thi
 ### 4. Configure the CLI
 
 ```bash
-export AUTOLEARN_SYNC_API_KEY="your-chosen-api-key-at-least-16-chars"
+export AUTOLEARN_SYNC_API_KEY="your-chosen-api-key-at-least-32-chars"
 uv run autolearn.py sync login --server-url https://your-project-123.convex.site
 ```
 
@@ -48,7 +48,7 @@ Same five endpoints as the Fastify server. See [`../docs/designs/sync/protocol-L
 
 | Method & path | Purpose |
 |---|---|
-| `POST /sync/register` | Provision a user (bcrypt-hashed API key) |
+| `POST /sync/register` | Provision a user (bcrypt-hashed API key); uniform `201 {"ok":true,"user_id":"…"}` for new and existing keys, `400` on a short key |
 | `POST /sync/push` | Upload encrypted blobs |
 | `POST /sync/pull` | Download encrypted blobs |
 | `GET /sync/status` | Per-persona file count, last sync, machines |
@@ -64,6 +64,25 @@ Same five endpoints as the Fastify server. See [`../docs/designs/sync/protocol-L
 | Path params | Native Express-style `:persona_id` | Parsed manually from URL (Convex HTTP Actions don't support path params in route patterns) |
 | Deployment | Docker or bare `bun run` | `npx convex deploy` |
 | Cost | Free (self-hosted) | Free tier: 100K reads/day, 10K writes/day |
+
+## Divergence from the Fastify server
+
+The `pushFiles` mutation mirrors the parts of the Fastify validation that fit the Convex document model. It rejects the whole batch (before any write) with HTTP `400 {"error":"invalid file","reason":"…"}` when:
+
+- `files.length > 32` (`reason: "too many files"`);
+- any `key` is outside the eight-file allowlist (`memories.jsonl`, `topics.jsonl`, `candidates.jsonl`, `memory.context.md`, `memory.md`, `user-profile.md`, `observations.jsonl`, `config.yaml`);
+- any `updated_at` is not a non-negative integer.
+
+Everything else diverges, deliberately:
+
+- **No rate limiting.** `/sync/register` and failed Bearer authentications are not rate limited (the Fastify server does 10 registrations/min/IP and 20 auth failures/min/IP).
+- **No per-user quota.** Stored ciphertext per user is unbounded by this code (Fastify: 128 MiB quota over all stored TEXT columns, `413` when exceeded).
+- **No `persona_id`/`machine_id`/`tag` length caps.** Those metadata bounds (256/256/128 characters) and the all-column byte accounting that makes them enforceable are Fastify-only.
+- **No body or per-file size cap beyond Convex's own platform limits.** Ciphertext/nonce shape and the 8 MiB-per-ciphertext cap are not validated here.
+- **Registration keeps `user_id`** in the `201` body for existing Convex clients; the Fastify server returns only `{"ok":true}`. Both now require ≥ 32 characters on new registrations and answer duplicate keys uniformly (no 409 oracle).
+- **Per-request bcrypt** with no positive-verification cache (see the table above).
+
+Convex behavior is verified by static inspection only in this repo: the `_generated/` bindings require `npx convex dev`, so there is no offline test harness for these handlers.
 
 ## Repo split migration
 

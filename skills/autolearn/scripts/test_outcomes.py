@@ -301,3 +301,56 @@ def test_missing_opencode_db_returns_no_db_marker(env):
     assert s.get("no_opencode_db") is True
     assert s["tool_parts"] == 0
     idx.close()
+
+
+# ---------------------------------------------------------------------------
+# Runner detection on the effective first token (CP-OUT-003, E2-R14)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "uv run --with pytest pytest -q",
+    "FOO=1 pytest",
+    "env FOO=1 uv run pytest -q",
+    "npm test",
+    "npm run test -- --watch",
+    "npm run test:unit",
+    "yarn test:ci",
+    "pnpm run test:watch",
+    "pnpm test",
+    "pnpm exec vitest run",
+    "npx jest",
+    "go test ./...",
+    "cargo test",
+    "python3 -m pytest -q",
+    "python -m unittest",
+    "pixi run test",
+])
+def test_is_test_command_accepts_real_runners(command):
+    assert outcomes.is_test_command("bash", {"command": command}, "") is True
+
+
+@pytest.mark.parametrize("command", [
+    "echo pytest",
+    "cat pytest.log",
+    "grep pytest src/",
+    "npm install",
+    "python -c 'print(1)'",
+    "make build",
+])
+def test_is_test_command_rejects_non_runners(command):
+    assert outcomes.is_test_command("bash", {"command": command}, "") is False
+
+
+def test_is_test_command_ignores_non_bash_tools():
+    assert outcomes.is_test_command("read", {"command": "pytest"}, "pytest 9 passed") is False
+
+
+def test_strip_command_wrappers_returns_effective_argv():
+    assert outcomes.strip_command_wrappers("env A=1 uv run --with pytest pytest -q")[:2] == [
+        "pytest", "-q",
+    ]
+    assert outcomes.strip_command_wrappers("npx --yes vitest") == ["vitest"]
+    # bare pnpm/pixi are runners themselves, not stripped away
+    assert outcomes.strip_command_wrappers("pnpm test")[:1] == ["pnpm"]
+    assert outcomes.strip_command_wrappers("pixi run test")[:1] == ["pixi"]
+    assert outcomes.strip_command_wrappers("pytest 'unterminated") == []

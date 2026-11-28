@@ -8,18 +8,91 @@ Spec: docs/designs/memory-insight/LLD.md, inspector-ui-EARS.md (MI-UI-*).
 """
 from __future__ import annotations
 
+import html
 import json
 import os
+import secrets
 import socket
+import tempfile
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import registry
 from registry import MemoryRegistry
 
 DEFAULT_PORT = 4321
+
+# --- CSRF / response-hardening (C9) ----------------------------------------
+
+CSRF_TOKEN = secrets.token_urlsafe(32)
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; connect-src 'self'; "
+        "img-src 'self' data:; base-uri 'none'; form-action 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+}
+
+_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def render_index() -> str:
+    """The single-page UI with the per-process CSRF token embedded."""
+    return INDEX_HTML.replace("__CSRF_TOKEN__", html.escape(CSRF_TOKEN, quote=True))
+
+
+def _lower_headers(headers) -> dict:
+    if not headers:
+        return {}
+    try:
+        items = headers.items()
+    except AttributeError:
+        return {}
+    return {str(k).lower(): v for k, v in items}
+
+
+def _csrf_ok(headers: dict) -> bool:
+    """Constant-time CSRF token comparison (non-ASCII/invalid input is a miss)."""
+    token = headers.get("x-csrf-token")
+    if not isinstance(token, str):
+        return False
+    try:
+        return secrets.compare_digest(token, CSRF_TOKEN)
+    except TypeError:
+        return False
+
+
+def _origin_ok(origin: str) -> bool:
+    """Accept only loopback http origins (browser same-origin guard)."""
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if parts.scheme != "http":
+        return False
+    return (parts.hostname or "").lower() in _ORIGIN_HOSTS
+
+
+def _host_ok(host_header: str) -> bool:
+    """Validate the Host header against loopback names (DNS-rebinding guard)."""
+    host = (host_header or "").strip()
+    if not host:
+        return False
+    if host.startswith("["):
+        end = host.find("]")
+        if end == -1:
+            return False
+        return host[1:end] == "::1"
+    if host == "::1":
+        return True
+    name = host.rsplit(":", 1)[0] if ":" in host else host
+    return name.lower() in _ORIGIN_HOSTS
 
 
 def resolve_persona_dir(args=None) -> Path:
@@ -77,11 +150,22 @@ def load_candidates(pdir: Path, status: str | None) -> list[dict]:
 
 def save_candidates(pdir: Path, candidates: list[dict]) -> None:
     path = pdir / "candidates.jsonl"
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        for c in candidates:
-            fh.write(json.dumps(c, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".candidates-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for c in candidates:
+                fh.write(json.dumps(c, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_skills(pdir: Path) -> dict:
@@ -138,14 +222,27 @@ def load_activity(pdir: Path, n: int = 50) -> list[dict]:
 # Route dispatch — pure function, testable without a socket
 # ---------------------------------------------------------------------------
 
-def handle_request(method: str, path: str, body: bytes, persona_dir: Path):
-    """Return (status, content_type, body_bytes)."""
+def handle_request(method: str, path: str, body: bytes, persona_dir: Path,
+                   headers=None):
+    """Return (status, content_type, body_bytes).
+
+    `headers` is optional so socket-free tests can pass a plain dict. POSTs
+    require the per-process CSRF token and a loopback Origin when present.
+    """
     reg = MemoryRegistry(persona_dir)
     parsed = urlparse(path)
     route = parsed.path.rstrip("/") or "/"
 
+    if method == "POST":
+        hdrs = _lower_headers(headers)
+        if not _csrf_ok(hdrs):
+            return 403, "application/json", b'{"error":"csrf"}'
+        origin = hdrs.get("origin")
+        if origin is not None and not _origin_ok(str(origin)):
+            return 403, "application/json", b'{"error":"origin"}'
+
     if method == "GET" and route == "/":
-        return 200, "text/html; charset=utf-8", INDEX_HTML.encode("utf-8")
+        return 200, "text/html; charset=utf-8", render_index().encode("utf-8")
 
     if method == "GET" and route == "/api/overview":
         records = reg.load()
@@ -279,31 +376,49 @@ def find_free_port(start: int, attempts: int = 10) -> int:
     return start  # last resort; let the HTTPServer error out clearly
 
 
-def serve(port: int = DEFAULT_PORT, persona_dir: Path | None = None,
-          open_browser: bool = True) -> None:
-    persona_dir = persona_dir or resolve_persona_dir()
-    chosen = find_free_port(port)
+def make_handler(persona_dir: Path):
+    """Build the request handler class for persona_dir (testable on a socket)."""
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # silence default logging
             pass
 
-        def dispatch(self, method: str):
-            length = int(self.headers.get("Content-Length", 0) or 0)
-            body = self.rfile.read(length) if length else b""
-            status, ctype, payload = handle_request(method, self.path, body, persona_dir)
+        def _write(self, status: int, ctype: str, payload: bytes):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-store")
+            for name, value in SECURITY_HEADERS.items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(payload)
+
+        def dispatch(self, method: str):
+            # DNS-rebinding guard: only loopback Host headers are served.
+            if not _host_ok(self.headers.get("Host", "")):
+                self._write(
+                    403, "application/json", b'{"error":"bad host"}'
+                )
+                return
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            body = self.rfile.read(length) if length else b""
+            status, ctype, payload = handle_request(
+                method, self.path, body, persona_dir, headers=dict(self.headers)
+            )
+            self._write(status, ctype, payload)
 
         def do_GET(self):
             self.dispatch("GET")
 
         def do_POST(self):
             self.dispatch("POST")
+
+    return Handler
+
+
+def serve(port: int = DEFAULT_PORT, persona_dir: Path | None = None,
+          open_browser: bool = True) -> None:
+    persona_dir = persona_dir or resolve_persona_dir()
+    chosen = find_free_port(port)
 
     url = f"http://127.0.0.1:{chosen}/"
     print(f"Inspector UI running at {url}")
@@ -312,7 +427,7 @@ def serve(port: int = DEFAULT_PORT, persona_dir: Path | None = None,
             webbrowser.open(url)
         except Exception:
             pass
-    httpd = ThreadingHTTPServer(("127.0.0.1", chosen), Handler)
+    httpd = ThreadingHTTPServer(("127.0.0.1", chosen), make_handler(persona_dir))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -369,27 +484,29 @@ INDEX_HTML = """<!doctype html>
 <main><div id="view"></div></main>
 <script>
 const view=document.getElementById('view');
+const CSRF="__CSRF_TOKEN__";
+const H={"X-CSRF-Token":CSRF};
 let cur='overview';
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{cur=b.dataset.v;
   document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));render();});
 async function api(p){const r=await fetch(p);return r.json();}
-function tierBadge(t){return `<span class="badge ${t||'cold'}">${t||'-'}</span>`;}
+function tierBadge(t){return `<span class="badge ${esc(t||'cold')}">${esc(t||'-')}</span>`;}
 async function render(){
   if(cur==='overview'){const o=await api('/api/overview');
     view.innerHTML=`<div class="cards">
       ${card(o.total,'active memories')}${card(o.tiers.hot,'hot')}${card(o.tiers.warm,'warm')}
       ${card(o.tiers.cold,'cold')}${card(o.tiers.evictable,'evictable')}${card(o.pending_candidates,'pending')}
       ${card(o.learned,'learned')}</div>
-      <p class="mute">${o.unscored} unscored — run <code>autolearn retention score</code>.</p>`;
+      <p class="mute">${esc(String(o.unscored))} unscored — run <code>autolearn retention score</code>.</p>`;
   } else if(cur==='memories'){const m=await api('/api/memories');
     view.innerHTML=`<table><thead><tr><th></th><th>memory</th><th>type</th><th>tier</th><th>score</th><th>strength</th><th>last</th></tr></thead><tbody>
       ${m.map(r=>`<tr onclick="detail('${r.id}')"><td>${r.pinned?'<span class=pin>\\u25c9</span>':''}</td>
-      <td>${esc(r.text)}</td><td>${r.type}</td><td>${tierBadge(r.tier)}</td>
-      <td>${r.retention_score==null?'-':r.retention_score}</td><td>${r.strength}</td><td>${r.last_reinforced||'-'}</td></tr>`).join('')}
+      <td>${esc(r.text)}</td><td>${esc(r.type)}</td><td>${tierBadge(r.tier)}</td>
+      <td>${esc(r.retention_score==null?'-':r.retention_score)}</td><td>${esc(String(r.strength))}</td><td>${esc(r.last_reinforced||'-')}</td></tr>`).join('')}
       </tbody></table>`;
   } else if(cur==='candidates'){const c=await api('/api/candidates');
     view.innerHTML=c.length?c.map(x=>`<div class=panel><b>${esc(x.tokens.join(' '))}</b> ${tierBadge('warm')}
-      <div class=mute>sw=${x.sw} ema=${x.ema} div=${x.divergence} dir=${x.direction}</div>
+      <div class=mute>sw=${esc(String(x.sw))} ema=${esc(String(x.ema))} div=${esc(String(x.divergence))} dir=${esc(x.direction)}</div>
       ${(x.utterances||[]).map(u=>'<div class=mute>\\u201c'+esc(u)+'\\u201d</div>').join('')}
       <p><button class=small onclick="cact('${x.id}','confirm')">Remember it</button>
       <button class=small onclick="cact('${x.id}','dismiss')">Dismiss</button></p></div>`).join('')
@@ -401,24 +518,24 @@ async function render(){
   } else if(cur==='skills'){const s=await api('/api/skills');
     const rows=Object.entries(s);
     view.innerHTML=rows.length?`<table><thead><tr><th>skill</th><th>uses</th><th>patches</th><th>state</th></tr></thead><tbody>
-      ${rows.map(([k,v])=>`<tr><td>${k}</td><td>${v.use_count||0}</td><td>${v.patch_count||0}</td><td>${v.state||'-'}</td></tr>`).join('')}
+      ${rows.map(([k,v])=>`<tr><td>${esc(k)}</td><td>${esc(String(v.use_count||0))}</td><td>${esc(String(v.patch_count||0))}</td><td>${esc(v.state||'-')}</td></tr>`).join('')}
       </tbody></table>`:'<p class=mute>No skills.</p>';
   } else if(cur==='activity'){const a=await api('/api/activity');
-    view.innerHTML=a.slice(-30).reverse().map(e=>`<div class=mute>${e.timestamp||''} · ${e.type||''}</div>`).join('')||'<p class=mute>No activity.</p>';
+    view.innerHTML=a.slice(-30).reverse().map(e=>`<div class=mute>${esc(e.timestamp||'')} · ${esc(e.type||'')}</div>`).join('')||'<p class=mute>No activity.</p>';
   }
 }
-function card(n,l){return `<div class=card><div class=n>${n}</div><div class=l>${l}</div></div>`;}
-function esc(s){return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function card(n,l){return `<div class=card><div class=n>${esc(String(n))}</div><div class=l>${esc(l)}</div></div>`;}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 async function detail(id){const r=await api('/api/memory/'+id);
   view.innerHTML=`<p><button class=small onclick="cur='memories';document.querySelectorAll('nav button')[1].click();">\\u2190 back</button></p>
     <div class=panel><b>${esc(r.text)}</b> ${tierBadge(r.tier)} ${r.pinned?'<span class=pin>\\u25c9 pinned</span>':''}
-    <div class=mute>type ${r.type} · strength ${(r.reinforcements||[]).length} · created ${r.created_at} · last ${r.last_reinforced}</div>
+    <div class=mute>type ${esc(r.type)} · strength ${esc(String((r.reinforcements||[]).length))} · created ${esc(r.created_at||'')} · last ${esc(r.last_reinforced||'')}</div>
     <p><button class=small onclick="mact('${id}','strengthen')">Strengthen</button></p>
     <h4>Retention curve</h4><div id="curve"></div></div>`;
   drawCurve(r.curve||[]);
 }
-async function mact(id,act){await fetch(`/api/memory/${id}/${act}`,{method:'POST'});detail(id);}
-async function cact(id,act){await fetch(`/api/candidate/${id}/${act}`,{method:'POST'});render();}
+async function mact(id,act){await fetch(`/api/memory/${id}/${act}`,{method:'POST',headers:H});detail(id);}
+async function cact(id,act){await fetch(`/api/candidate/${id}/${act}`,{method:'POST',headers:H});render();}
 function drawCurve(pts){const el=document.getElementById('curve');if(!pts||!pts.length){el.innerHTML='<p class=mute>no curve</p>';return;}
   const w=600,h=160,p=24;const xs=pts.map(p=>new Date(p[0]).getTime()),ys=pts.map(p=>p[1]);
   const xmin=Math.min(...xs),xmax=Math.max(...xs),ymin=0,ymax=1;

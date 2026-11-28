@@ -37,7 +37,8 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import * as core from "./autolearn-core.mjs"
 
 // Loosely-typed event payloads (pi's full types live behind the type-only
@@ -57,7 +58,12 @@ export default function autolearnPi(pi: ExtensionAPI) {
     return
   }
 
-  core.ensureStore()
+  try {
+    if (core.ensureStore() === false) return
+  } catch (err) {
+    core.dbg("store init failed", err instanceof Error ? err.message : String(err))
+    return
+  }
   // `config` must be mutable — re-read at every trigger point so live edits
   // to config.yaml take effect without a reload (same as the v2 shell).
   let config = core.parseConfig()
@@ -137,7 +143,7 @@ export default function autolearnPi(pi: ExtensionAPI) {
       core.dbg("REVIEW SPAWN FAILED (pi)", err?.message)
       console.error("[autolearn] Review spawn failed:", err?.message)
       try {
-        writeFileSync(join(core.AL_HOME, `review-failed-${Date.now()}.md`), reviewMd)
+        core.atomicWrite(join(core.AL_HOME, `review-failed-${Date.now()}.md`), reviewMd)
       } catch {}
     } finally {
       // @spec CM-RS-005
@@ -217,14 +223,14 @@ export default function autolearnPi(pi: ExtensionAPI) {
 
       if (role === "user") {
         // @spec CM-TC-004, CM-TC-007 (threshold unit = USER messages)
-        const content = core.redact(core.truncate(raw, 1000))
+        const content = core.truncate(core.redact(raw), 1000)
         buffer.push({ role: "user", content, timestamp: new Date().toISOString() })
         trimBuffer()
         userMsgCount++
         core.dbg("USER MESSAGE (pi)", content.length, "chars, total", userMsgCount)
       } else {
         // @spec CM-TC-005, CM-TC-001
-        const content = core.redact(core.truncate(raw, 2000))
+        const content = core.truncate(core.redact(raw), 2000)
         buffer.push({ role: "assistant", content, timestamp: new Date().toISOString() })
         trimBuffer()
         core.dbg("ASSISTANT TURN (pi)", content.length, "chars")

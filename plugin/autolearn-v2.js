@@ -26,6 +26,7 @@
  * AUTOLEARN_DEBUG).
  */
 
+import { join } from "path"
 import * as core from "./autolearn-core.mjs"
 
 const REVIEWER_AGENTS = new Set(["autolearn-reviewer"])
@@ -44,7 +45,12 @@ export default {
       return
     }
 
-    core.ensureStore()
+    try {
+      if (core.ensureStore() === false) return
+    } catch (err) {
+      core.dbg("store init failed", err?.message)
+      return
+    }
     let config = core.parseConfig()
     const directory = ctx?.location?.directory || ctx?.directory || process.cwd()
     const projectName = () => String(directory).split("/").pop() || "unknown"
@@ -137,9 +143,7 @@ export default {
         core.dbg("REVIEW SPAWN FAILED (v2)", err.message)
         console.error("[autolearn] Review spawn failed:", err.message)
         try {
-          const { writeFileSync: wfs } = await import("fs")
-          const { join: jn } = await import("path")
-          wfs(jn(core.AL_HOME, `review-failed-${Date.now()}.md`), reviewMd)
+          core.atomicWrite(join(core.AL_HOME, `review-failed-${Date.now()}.md`), reviewMd)
         } catch {}
       } finally {
         // @spec CM-RS-005
@@ -200,7 +204,7 @@ export default {
           const text = item?.payload?.text
           if (!text) break
 
-          const content = core.redact(core.truncate(text, 1000))
+          const content = core.truncate(core.redact(text), 1000)
           st.buffer.push({ role: "user", content, timestamp: new Date().toISOString() })
           trimBuffer(st)
           st.userMsgCount++
@@ -245,7 +249,7 @@ export default {
           if (!text) break
           assistantTexts.delete(data.assistantMessageID)
 
-          const content = core.redact(core.truncate(text, 2000))
+          const content = core.truncate(core.redact(text), 2000)
           st.buffer.push({ role: "assistant", content, timestamp: new Date().toISOString() })
           trimBuffer(st)
           core.dbg("ASSISTANT TURN (v2)", sid, content.length, "chars")

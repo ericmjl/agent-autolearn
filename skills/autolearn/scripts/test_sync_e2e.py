@@ -122,7 +122,13 @@ def crypto_state():
 
 
 def encrypt_file(crypto_state, rel_path, plaintext_bytes):
-    """Helper: encrypt a file's contents the same way autolearn.py does."""
+    """Helper: encrypt a file the way autolearn.py does, minus AAD.
+
+    autolearn.py binds ``sync_aad(persona_id, key, updated_at)``; this helper
+    deliberately omits it so the tests exercise the server round-trip only and
+    do not assert AAD parity (that is covered by test_sync_crypto.py and
+    test_sync_client.py).
+    """
     persona_key = sc.derive_persona_key(crypto_state["master_key"], crypto_state["persona_id"])
     file_key = sc.derive_file_key(persona_key, rel_path)
     record = sc.encrypt(file_key, plaintext_bytes)

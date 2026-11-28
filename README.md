@@ -55,6 +55,11 @@ curl -fsSL https://raw.githubusercontent.com/ericmjl/agent-autolearn/main/instal
 
 This copies the adapters, installs the skill, patches your `opencode.json` (OpenCode only), and initializes the store. pi needs no config — the extension is auto-discovered from `~/.pi/agent/extensions/`.
 
+The one-liner tracks `main`, i.e. whatever is committed there today. For a
+reproducible install, pin a tag or commit SHA in the raw URL instead
+(`.../agent-autolearn/<tag-or-sha>/install.sh`) and review `install.sh` before
+running a pipe-to-shell installer.
+
 ### Manual install
 
 ```bash
@@ -64,9 +69,9 @@ bash agent-autolearn/install.sh
 
 ### What the installer does
 
-1. Copies `plugin/autolearn.js` (v1), `plugin/autolearn-v2.js` (v2), and `plugin/autolearn-core.mjs` (shared) to `~/.config/opencode/plugins/`, plus `plugin/autolearn-pi.ts` and the shared core to `~/.pi/agent/extensions/`
+1. Copies `plugin/autolearn.js` (v1) to `~/.config/opencode/plugins-v1/`, and `plugin/autolearn-v2.js` (v2) plus `plugin/autolearn-core.mjs` (shared) to `~/.config/opencode/plugins/`, plus `plugin/autolearn-pi.ts` and the shared core to `~/.pi/agent/extensions/`. The v1 shell stays outside `plugins/` because OpenCode v2 loads every `.js` in that directory as a v2 plugin and rejects the v1 export.
 2. Installs the single consolidated `autolearn` skill (reviewer/observer/curator references + both CLIs) to `~/.agents/skills/autolearn/`, replacing the three legacy skill dirs
-3. Patches `~/.config/opencode/opencode.json` to register the v1 plugin under `plugin`, the v2 plugin under `plugins`, the instructions entry, and the reviewer agent
+3. Patches `~/.config/opencode/opencode.json` to register the v1 plugin by path under `plugin`, the instructions entry, and the reviewer agent — both the V1 `agent.autolearn-reviewer.permission` object and the V2 `agents.autolearn-reviewer.permissions` array. The v2 shell needs no `plugins` entry: OpenCode v2 discovers `plugins/autolearn-v2.js` automatically, and the installer drops stale file-path registrations.
 4. Runs `autolearn.py init`, `retention score`, and `memory compose` to create and bootstrap `~/.autolearn/personas/default/`
 
 ### Verify
@@ -74,19 +79,18 @@ bash agent-autolearn/install.sh
 After installing, restart OpenCode / pi to load the adapter. With `opencode2` you can hot-reload in place — `opencode2 service restart` reloads plugins/config without quitting open sessions (note: running it from inside an agent session cancels that in-flight shell command, but the session survives and reconnects). You can confirm the store with:
 
 ```bash
-uv run ~/.agents/skills/autolearn/scripts/autolearn.py memory list
+uv run --no-project ~/.agents/skills/autolearn/scripts/autolearn.py memory list
 ```
 
 In pi, run `/autolearn-review` inside a session to force a review of the current conversation buffer.
 
 ### Manual opencode.json config
 
-If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what the installer adds. The `plugin` key is read by v1 (v2 ignores-then-normalizes it); the `plugins` key is native v2 (v1 ignores unknown keys). One file serves both versions:
+If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what the installer adds. The `plugin` key is read by v1; v2 discovers `plugins/autolearn-v2.js` from the plugins directory on its own, so a `plugins` entry is not needed (a file path there only produces a "must be a directory" warning).
 
 ```json
 {
-  "plugin": ["./plugins/autolearn.js"],
-  "plugins": ["./plugins/autolearn-v2.js"],
+  "plugin": ["./plugins-v1/autolearn.js"],
   "instructions": ["~/.autolearn/personas/default/memory.context.md"],
   "agent": {
     "autolearn-reviewer": {
@@ -95,14 +99,97 @@ If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what 
       "steps": 20,
       "prompt": "Load the autolearn skill and follow references/reviewer.md to review the attached conversation for learning opportunities. Take immediate action: record observations, update memory, create or patch skills.",
       "permission": {
-        "bash": "allow", "read": "allow", "glob": "allow", "grep": "allow",
-        "write": "allow", "edit": "deny", "webfetch": "deny", "task": "deny",
-        "skill": "allow", "external_directory": "allow"
+        "bash": {
+          "*": "deny",
+          "uv run --no-project $HOME/.agents/skills/autolearn/scripts/autolearn.py *": "allow",
+          "uv run --no-project $HOME/.agents/skills/autolearn/scripts/improve.py observe *": "allow",
+          "uv run --no-project $HOME/.agents/skills/autolearn/scripts/improve.py due": "allow",
+          "uv run --no-project /home/you/.agents/skills/autolearn/scripts/autolearn.py *": "allow",
+          "uv run --no-project /home/you/.agents/skills/autolearn/scripts/improve.py observe *": "allow",
+          "uv run --no-project /home/you/.agents/skills/autolearn/scripts/improve.py due": "allow"
+        },
+        "read": "allow",
+        "glob": "allow",
+        "grep": "allow",
+        "edit": {
+          "*": "deny",
+          "~/.autolearn/*": "allow"
+        },
+        "webfetch": "deny",
+        "task": "deny",
+        "skill": "allow",
+        "external_directory": {
+          "*": "deny",
+          "~/.autolearn/*": "allow",
+          "~/.agents/skills/*": "allow"
+        }
       }
+    }
+  },
+  "agents": {
+    "autolearn-reviewer": {
+      "description": "Reviews past conversations for self-improvement opportunities",
+      "mode": "all",
+      "system": "Load the autolearn skill and follow references/reviewer.md to review the attached conversation for learning opportunities. Take immediate action: record observations, update memory, create or patch skills.",
+      "permissions": [
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "uv run --no-project $HOME/.agents/skills/autolearn/scripts/autolearn.py *", "effect": "allow" },
+        { "action": "shell", "resource": "uv run --no-project $HOME/.agents/skills/autolearn/scripts/improve.py observe *", "effect": "allow" },
+        { "action": "shell", "resource": "uv run --no-project $HOME/.agents/skills/autolearn/scripts/improve.py due", "effect": "allow" },
+        { "action": "shell", "resource": "uv run --no-project /home/you/.agents/skills/autolearn/scripts/autolearn.py *", "effect": "allow" },
+        { "action": "shell", "resource": "uv run --no-project /home/you/.agents/skills/autolearn/scripts/improve.py observe *", "effect": "allow" },
+        { "action": "shell", "resource": "uv run --no-project /home/you/.agents/skills/autolearn/scripts/improve.py due", "effect": "allow" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "~/.autolearn/*", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "*", "effect": "allow" },
+        { "action": "external_directory", "resource": "*", "effect": "deny" },
+        { "action": "external_directory", "resource": "~/.autolearn/*", "effect": "allow" },
+        { "action": "external_directory", "resource": "~/.agents/skills/*", "effect": "allow" }
+      ]
     }
   }
 }
 ```
+
+**Reviewer permissions.** The reviewer is an LLM with shell access, so it gets
+a narrow allowlist rather than blanket `bash: allow`. OpenCode reads two
+shapes: V1 uses the `agent.*.permission` object (granular form, last matching
+rule wins, `edit` covers `edit`/`write`/`patch` — `write` is intentionally
+absent), V2 uses the ordered `agents.*.permissions` array (`shell`/`subagent`
+instead of `bash`/`task`, and because V2's base policy starts at allow, every
+deny is restated). Both blocks coexist; each version ignores the other's key,
+and the installer rewrites both on every run so upgrades converge.
+
+What the allowlist actually grants: `read`/`glob`/`grep`/`skill`, and only the
+installed `autolearn.py` / `improve.py observe|due` CLIs invoked as
+`uv run --no-project <exact scripts path> …`, plus edits limited to
+`~/.autolearn/*`. The installed CLI and skill tree under `~/.agents/skills/`
+are read-only (`external_directory` still grants read access), so a
+prompt-injected reviewer cannot edit its own CLI and then run it. Shell rules
+pin **argv[0]**: the
+pattern starts with `uv run --no-project` and the exact
+`/.agents/skills/autolearn/scripts/` path, in both the literal `$HOME/…` form
+and the expanded-home form. So `uv run python -c … …/autolearn.py`,
+`uv run --with evil …`, `uv run /tmp/autolearn.py`, a bare
+`uv run …/autolearn.py` without `--no-project`, `git log --ext-diff`, and
+`bash -c …` all fall through to the `*` deny. **`--no-project` is mandatory for
+every documented CLI command.** Git commands are not allowed at all
+(`git log --ext-diff` and pager handling are an arbitrary-code-execution
+class), web fetch and subagents are denied, and any external directory outside
+the two store roots is denied.
+
+This is a spend/egress brake with exact-prefix argv[0] pinning, **not** a proof
+that no code can execute. OpenCode's shell scanner documents limits around
+malformed syntax and dynamic evaluation (`eval`-style), quoted or dynamically
+constructed commands may not be analyzable, and a chained command appended
+after the pinned prefix remains a residual risk. The layers that do not depend
+on glob semantics are the review-prompt fencing (conversation text is untrusted
+data), `references/reviewer.md`'s no-chaining rule, the minimal subprocess
+environment, and edits being confined to the two store roots. Install into a
+dedicated account/VM if you need a hard boundary.
 
 ## The enforced methodology (identical in every harness)
 
@@ -169,37 +256,37 @@ Full command catalogue: [`skills/autolearn/references/cli.md`](skills/autolearn/
 AL=~/.agents/skills/autolearn/scripts
 
 # Initialize the autolearn store
-uv run $AL/autolearn.py init
+uv run --no-project $AL/autolearn.py init
 
 # Memory (composed into memory.context.md, injected into every session)
-uv run $AL/autolearn.py memory add "Use uv tool for Python CLI tools, never pip3 install"
-uv run $AL/autolearn.py memory list
-uv run $AL/autolearn.py memory strengthen <keyword>
+uv run --no-project $AL/autolearn.py memory add "Use uv tool for Python CLI tools, never pip3 install"
+uv run --no-project $AL/autolearn.py memory list
+uv run --no-project $AL/autolearn.py memory strengthen <keyword>
 
 # User profile (communication/workflow preferences)
-uv run $AL/autolearn.py user add "Prefers concise responses"
+uv run --no-project $AL/autolearn.py user add "Prefers concise responses"
 
 # Skills
-uv run $AL/autolearn.py skill create <name> "<description>"
-uv run $AL/autolearn.py skill patch <name> <section> "<content>"
-uv run $AL/autolearn.py skill list
+uv run --no-project $AL/autolearn.py skill create <name> "<description>"
+uv run --no-project $AL/autolearn.py skill patch <name> <section> "<content>"
+uv run --no-project $AL/autolearn.py skill list
 
 # Curator (lifecycle management)
-uv run $AL/autolearn.py curator run
+uv run --no-project $AL/autolearn.py curator run
 
 # Session search (FTS5 over past harness conversations)
-uv run $AL/autolearn.py search init
-uv run $AL/autolearn.py search query "<terms>"
+uv run --no-project $AL/autolearn.py search init
+uv run --no-project $AL/autolearn.py search query "<terms>"
 
 # Cross-machine sync (E2E-encrypted, opt-in)
-uv run $AL/autolearn.py sync login
-uv run $AL/autolearn.py sync push
+uv run --no-project $AL/autolearn.py sync login
+uv run --no-project $AL/autolearn.py sync push
 
 # Behavioral rules + AGENTS.md escalation (improve.py)
-uv run $AL/improve.py observe "<rule>" --project <name> [--domain <domain>]
-uv run $AL/improve.py status
-uv run $AL/improve.py due
-uv run $AL/improve.py escalate --apply
+uv run --no-project $AL/improve.py observe "<rule>" --project <name> [--domain <domain>]
+uv run --no-project $AL/improve.py status
+uv run --no-project $AL/improve.py due
+# `improve.py escalate` only suggests a promotion; editing AGENTS.md is manual
 ```
 
 Most `autolearn.py` commands accept `--persona <name>` to operate on a specific persona (default: machine-wide default or `default`). The plugin auto-syncs on session start and after reviews when `AUTOLEARN_SYNC_API_KEY` is set — see [Privacy](#privacy) and [`docs/designs/sync/`](docs/designs/sync/).
@@ -213,7 +300,7 @@ Both CLIs ship inside the single `autolearn` skill:
 | `autolearn.py` | `~/.agents/skills/autolearn/scripts/autolearn.py` | `~/.autolearn/` | Memory, skills, curator, wiki, search, sync |
 | `improve.py` | `~/.agents/skills/autolearn/scripts/improve.py` | `~/.agent-improvement/rules.yaml` | Behavioral rule tracking and AGENTS.md escalation |
 
-The observer mode records corrections in-session via `improve.py observe`; the reviewer does the same in batch (reviewer.md Step 4), and `improve.py escalate --apply` promotes repeated rules into the appropriate `AGENTS.md` file. Full escalation logic: [`skills/autolearn/references/observer.md`](skills/autolearn/references/observer.md).
+The observer mode records corrections in-session via `improve.py observe`; the reviewer does the same in batch (reviewer.md Step 4), and `improve.py escalate` suggests promoting repeated rules into an `AGENTS.md` file. Writes stay manual: agents never apply global `AGENTS.md` changes themselves (project-local targets must be absolute paths under the project or `~/.autolearn`). Full escalation logic: [`skills/autolearn/references/observer.md`](skills/autolearn/references/observer.md).
 
 ## Data layout
 
@@ -277,7 +364,7 @@ by every `curator run`, including runs that make no changes.
 - **Run it manually any time:**
 
   ```bash
-  uv run ~/.agents/skills/autolearn/scripts/autolearn.py curator run
+  uv run --no-project ~/.agents/skills/autolearn/scripts/autolearn.py curator run
   ```
 
 - **Prefer wall-clock scheduling?** Use your OS scheduler directly — no
@@ -298,7 +385,7 @@ by every `curator run`, including runs that make no changes.
 
 ## Troubleshooting
 
-**`opencode2` logs a plugin warning for autolearn.js.** Under v2, a warning like `failed to load plugin .../plugins/autolearn.js ... Expected object at ["default"]` appears once per service start. This is expected: v2 normalizes the v1 `plugin` key and cannot load v1-style plugins, so it skips the v1 shell and loads `./plugins/autolearn-v2.js` from the `plugins` key instead. Verify with `opencode2 plugin list` — the `autolearn-v2.js` entry must not be `(failed)`. Once you retire v1, remove the `plugin` entry from `opencode.json` to silence the warning.
+**`opencode2` reports a server plugin error for autolearn.js.** Installs made before the layout split placed the v1 shell in `~/.config/opencode/plugins/`, where OpenCode v2 loads every `.js` file as a v2 plugin and rejects the v1 function export (`Plugin must export a default definition with an id and an effect or setup function`). Re-run `install.sh`: it moves the v1 shell to `~/.config/opencode/plugins-v1/`, removes the stale copy from `plugins/`, and registers only the v1 path in `plugin`. The v2 shell is discovered from `plugins/autolearn-v2.js`.
 
 **Reviews silently failing.** When a threshold- or idle-triggered review fails to spawn, the adapter saves the formatted review (context + conversation) to `~/.autolearn/review-failed-{timestamp}.md`. List recent failures with `ls ~/.autolearn/review-failed-*.md`. The error itself is logged to `~/.autolearn/debug.log` (when `AUTOLEARN_DEBUG=1` is set) and to stderr — read the most recent failure file to see which conversation triggered it.
 
@@ -311,18 +398,22 @@ by every `curator run`, including runs that make no changes.
 **Manual verification.** Confirm the store is healthy:
 
 ```bash
-uv run ~/.agents/skills/autolearn/scripts/autolearn.py memory list
-uv run ~/.agents/skills/autolearn/scripts/autolearn.py search status
-uv run ~/.agents/skills/autolearn/scripts/autolearn.py curator status
+uv run --no-project ~/.agents/skills/autolearn/scripts/autolearn.py memory list
+uv run --no-project ~/.agents/skills/autolearn/scripts/autolearn.py search status
+uv run --no-project ~/.agents/skills/autolearn/scripts/autolearn.py curator status
 ```
 
 ## Privacy
 
-Autolearn records conversation excerpts locally to learn from them. By default **nothing leaves your machine**:
+Autolearn records conversation excerpts locally to learn from them. The only
+content that leaves your machine is the review prompt itself: a redacted
+conversation excerpt, sent to the model provider configured for your
+OpenCode/pi session. Nothing else is transmitted.
 
-- All data lives under `~/.autolearn/` and `~/.agent-improvement/`.
-- Messages are redacted of likely secrets (API keys, tokens, passwords) before buffering.
-- The adapters and core CLI do not make outbound network requests. Sync is opt-in and E2E-encrypted: the adapter auto-pulls on session start and auto-pushes after reviews when `AUTOLEARN_SYNC_API_KEY` is set. Two interchangeable backends: **Fastify** (self-hosted, free, `sync-server/`) or **Convex** (managed, `sync-convex/`). See [`docs/high-level-design.md`](docs/high-level-design.md) Decisions 5–7.
+- All data lives under `~/.autolearn/` and `~/.agent-improvement/` (managed directories are 0700, data files 0600).
+- Message text is redacted before buffering and before truncation — best effort, covering PEM private keys, JWTs, Anthropic/OpenAI keys, AWS key ids, GitHub/GitLab tokens, Slack tokens, credentials embedded in URLs, and `NAME=secret`-style assignments. Residual risk: arbitrary high-entropy strings without a known prefix (or a secret split across two messages) cannot be caught by pattern matching.
+- Reviewer/curator subprocesses get a minimal environment (no `AWS_*`, `GITHUB_*`, `SSH_*`, `NODE_OPTIONS`, `DATABASE_URL`, …) and the granular permission allowlist described above.
+- Sync is opt-in and E2E-encrypted, and stays off until you run `sync login` and export `AUTOLEARN_SYNC_API_KEY`; the adapter then auto-pulls on session start and auto-pushes after reviews. Two interchangeable backends: **Fastify** (self-hosted, free, `sync-server/`) or **Convex** (managed, `sync-convex/`). See [`docs/high-level-design.md`](docs/high-level-design.md) Decisions 5–7.
 - To wipe everything: `rm -rf ~/.autolearn ~/.agent-improvement` and remove the plugin/instructions entries from `~/.config/opencode/opencode.json` plus the two files from `~/.pi/agent/extensions/`.
 
 ## Uninstall
@@ -331,9 +422,9 @@ There is no automated uninstaller. To remove manually:
 
 ```bash
 # Remove adapters and installed skill
-rm ~/.config/opencode/plugins/autolearn.js \
-   ~/.config/opencode/plugins/autolearn-v2.js \
+rm ~/.config/opencode/plugins/autolearn-v2.js \
    ~/.config/opencode/plugins/autolearn-core.mjs \
+   ~/.config/opencode/plugins-v1/autolearn.js \
    ~/.pi/agent/extensions/autolearn-pi.ts \
    ~/.pi/agent/extensions/autolearn-core.mjs
 rm -rf ~/.agents/skills/autolearn

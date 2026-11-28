@@ -102,17 +102,29 @@ def derive_file_key(persona_key: bytes, file_path: str) -> bytes:
     return hmac.new(persona_key, file_path.encode("utf-8"), hashlib.sha256).digest()
 
 
+# @spec SYNC-ENC-008
+def sync_aad(persona_id: str, key: str, updated_at: int) -> bytes:
+    """Associated data binding a sync blob to its persona, file key and mtime.
+
+    NUL-separated so no field can shadow another. Both ends must derive this
+    from the *same* triple or GCM authentication fails (C5).
+    """
+    return f"{persona_id}\0{key}\0{int(updated_at)}".encode("utf-8")
+
+
 # @spec SYNC-ENC-008, SYNC-ENC-009
-def encrypt(file_key: bytes, plaintext: bytes) -> dict:
+def encrypt(file_key: bytes, plaintext: bytes,
+            associated_data: bytes | None = None) -> dict:
     """Encrypt plaintext with AES-256-GCM under file_key.
 
     Returns a dict with base64-encoded `ciphertext` (includes the GCM tag
     appended, per the cryptography library's AESGCM API) and `nonce`.
+    `associated_data` defaults to None so non-sync callers are unchanged.
     """
     nonce = secrets.token_bytes(NONCE_BYTES)
     aesgcm = AESGCM(file_key)
     # AESGCM.encrypt returns ciphertext || tag (tag is the last 16 bytes).
-    ct_and_tag = aesgcm.encrypt(nonce, plaintext, associated_data=None)
+    ct_and_tag = aesgcm.encrypt(nonce, plaintext, associated_data=associated_data)
     return {
         "ciphertext": base64.b64encode(ct_and_tag).decode("ascii"),
         "nonce": base64.b64encode(nonce).decode("ascii"),
@@ -120,16 +132,18 @@ def encrypt(file_key: bytes, plaintext: bytes) -> dict:
 
 
 # @spec SYNC-ENC-009, SYNC-ENC-010
-def decrypt(file_key: bytes, nonce_b64: str, ciphertext_b64: str) -> bytes:
+def decrypt(file_key: bytes, nonce_b64: str, ciphertext_b64: str,
+            associated_data: bytes | None = None) -> bytes:
     """Decrypt and verify an AES-256-GCM record.
 
-    Raises TamperError if the authentication tag does not verify.
+    Raises TamperError if the authentication tag does not verify. The error
+    message never includes plaintext.
     """
     nonce = base64.b64decode(nonce_b64)
     ct_and_tag = base64.b64decode(ciphertext_b64)
     aesgcm = AESGCM(file_key)
     try:
-        return aesgcm.decrypt(nonce, ct_and_tag, associated_data=None)
+        return aesgcm.decrypt(nonce, ct_and_tag, associated_data=associated_data)
     except Exception as exc:
         # @spec SYNC-ENC-010
         raise TamperError(f"GCM authentication tag verification failed: {exc}") from exc
