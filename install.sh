@@ -184,7 +184,6 @@ reviewer["permission"] = {
     "edit": {
         "*": "deny",
         "~/.autolearn/*": "allow",
-        "~/.agents/skills/*": "allow",
     },
     "webfetch": "deny",
     "task": "deny",
@@ -217,7 +216,6 @@ agents_v2["permissions"] = (
     + [
         {"action": "edit", "resource": "*", "effect": "deny"},
         {"action": "edit", "resource": "~/.autolearn/*", "effect": "allow"},
-        {"action": "edit", "resource": "~/.agents/skills/*", "effect": "allow"},
         {"action": "webfetch", "resource": "*", "effect": "deny"},
         {"action": "subagent", "resource": "*", "effect": "deny"},
         {"action": "skill", "resource": "*", "effect": "allow"},

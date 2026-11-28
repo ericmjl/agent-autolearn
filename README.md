@@ -114,8 +114,7 @@ If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what 
         "grep": "allow",
         "edit": {
           "*": "deny",
-          "~/.autolearn/*": "allow",
-          "~/.agents/skills/*": "allow"
+          "~/.autolearn/*": "allow"
         },
         "webfetch": "deny",
         "task": "deny",
@@ -144,7 +143,6 @@ If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what 
         { "action": "read", "resource": "*", "effect": "allow" },
         { "action": "edit", "resource": "*", "effect": "deny" },
         { "action": "edit", "resource": "~/.autolearn/*", "effect": "allow" },
-        { "action": "edit", "resource": "~/.agents/skills/*", "effect": "allow" },
         { "action": "webfetch", "resource": "*", "effect": "deny" },
         { "action": "subagent", "resource": "*", "effect": "deny" },
         { "action": "skill", "resource": "*", "effect": "allow" },
@@ -169,7 +167,10 @@ and the installer rewrites both on every run so upgrades converge.
 What the allowlist actually grants: `read`/`glob`/`grep`/`skill`, and only the
 installed `autolearn.py` / `improve.py observe|due` CLIs invoked as
 `uv run --no-project <exact scripts path> …`, plus edits limited to
-`~/.autolearn/*` and `~/.agents/skills/*`. Shell rules pin **argv[0]**: the
+`~/.autolearn/*`. The installed CLI and skill tree under `~/.agents/skills/`
+are read-only (`external_directory` still grants read access), so a
+prompt-injected reviewer cannot edit its own CLI and then run it. Shell rules
+pin **argv[0]**: the
 pattern starts with `uv run --no-project` and the exact
 `/.agents/skills/autolearn/scripts/` path, in both the literal `$HOME/…` form
 and the expanded-home form. So `uv run python -c … …/autolearn.py`,

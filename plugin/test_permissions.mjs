@@ -62,6 +62,23 @@ function decideV2(permissions, command) {
   return effect
 }
 
+function decideV1Resource(rules, resource) {
+  let effect = null
+  for (const [pattern, ruleEffect] of Object.entries(rules)) {
+    if (globToRegExp(pattern).test(resource)) effect = ruleEffect
+  }
+  return effect
+}
+
+function decideV2Resource(permissions, action, resource) {
+  let effect = null
+  for (const rule of permissions) {
+    if (rule.action !== action) continue
+    if (globToRegExp(rule.resource).test(resource)) effect = rule.effect
+  }
+  return effect
+}
+
 console.log("Installing into a scratch HOME")
 const child = spawnSync("bash", ["install.sh"], {
   cwd: repoRoot,
@@ -144,6 +161,18 @@ ok(v1Allows.every(p => !p.startsWith("git")), "V1 has no git allow rules")
 ok(v2ShellAllows.every(p => !p.startsWith("git")), "V2 has no git allow rules")
 ok(!v1Allows.some(p => /\*/.test(p.slice(0, p.indexOf("/.agents/skills")))), "V1: no wildcard before the CLI path")
 ok(!v2ShellAllows.some(p => /\*/.test(p.slice(0, p.indexOf("/.agents/skills")))), "V2: no wildcard before the CLI path")
+
+console.log("Edit policy")
+const storeSkill = "~/.autolearn/personas/default/skills/demo/SKILL.md"
+const installedCli = `${absScripts}/autolearn.py`
+const installedCliTilde = "~/.agents/skills/autolearn/scripts/autolearn.py"
+ok(decideV1Resource(v1.edit, storeSkill) === "allow", "V1 allows edits under the store")
+ok(decideV1Resource(v1.edit, installedCliTilde) === "deny", "V1 denies edits to the installed CLI")
+ok(decideV1Resource(v1.edit, installedCli) === "deny", "V1 denies edits to the absolute installed CLI")
+ok(decideV2Resource(v2, "edit", storeSkill) === "allow", "V2 allows edits under the store")
+ok(decideV2Resource(v2, "edit", installedCliTilde) === "deny", "V2 denies edits to the installed CLI")
+ok(decideV2Resource(v2, "edit", installedCli) === "deny", "V2 denies edits to the absolute installed CLI")
+ok(decideV1Resource(v1.external_directory, installedCliTilde) === "allow", "V1 still allows read access to the skill tree")
 
 console.log(`\n${passed} passed, ${failed} failed`)
 rmSync(HOME, { recursive: true, force: true })
