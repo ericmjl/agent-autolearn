@@ -34,9 +34,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "fs"
-import { spawn as nodeSpawn } from "child_process"
+import { spawn as nodeSpawn, execFileSync } from "child_process"
 import { homedir } from "os"
-import { join } from "path"
+import { dirname, join } from "path"
 
 export const AL_HOME = process.env.AUTOLEARN_HOME || join(homedir(), ".autolearn")
 export const PERSONAS_DIR = join(AL_HOME, "personas")
@@ -191,19 +191,40 @@ export function spawnDetached(cmd, opts = {}) {
     ...spawnOpts,
     env: spawnOpts.env || { ...process.env },
   })
+  // A missing runtime (e.g. `uv` not on the host's PATH) raises 'error'
+  // asynchronously; without a listener it is an uncaught exception that takes
+  // the whole harness process down with it.
+  proc.on("error", (err) => {
+    try { console.error("[autolearn] spawn failed:", cmd[0], err?.message) } catch {}
+  })
   try { proc.unref() } catch {}
   return proc
 }
 
 // Windows shim: the review wrapper is a POSIX sh script, which Bun.spawn
 // cannot execute directly on win32. Run it via Git Bash instead.
+//
+// Git for Windows is not always in Program Files: Scoop, Chocolatey, winget
+// and portable installs put it elsewhere, and the managed OpenCode server may
+// not have `bash` on PATH even when `git` is (issue #39). Ask git itself where
+// it lives, then look for bash next to it.
 function findGitBash() {
-  const candidates = [
-    process.env.OPENCODE_GIT_BASH_PATH,
+  const candidates = [process.env.OPENCODE_GIT_BASH_PATH]
+  try {
+    const execPath = execFileSync("git", ["--exec-path"], { encoding: "utf8", timeout: 5000 }).trim()
+    // <git-root>/mingw64/libexec/git-core -> <git-root>/bin/bash.exe
+    let dir = execPath
+    for (let i = 0; i < 5 && dir; i++) {
+      dir = dirname(dir)
+      candidates.push(join(dir, "bin", "bash.exe"))
+    }
+  } catch {}
+  candidates.push(
     "C:/Program Files/Git/bin/bash.exe",
     "C:/Program Files (x86)/Git/bin/bash.exe",
-  ].filter(Boolean)
+  )
   for (const c of candidates) {
+    if (!c) continue
     try { if (existsSync(c)) return c } catch {}
   }
   return "bash"
@@ -426,11 +447,109 @@ export function truncate(text, maxLen) {
 }
 
 // @spec MI-CMP-009, MI-CMP-010
+// OpenCode reads both opencode.json and opencode.jsonc, so write to the file the
+// user actually keeps instead of creating a second, competing global config.
+export function resolveConfigPath() {
+  const dir = join(homedir(), ".config", "opencode")
+  for (const name of ["opencode.jsonc", "opencode.json"]) {
+    const p = join(dir, name)
+    try { if (existsSync(p)) return p } catch {}
+  }
+  return join(dir, "opencode.json")
+}
+
+// Replace JSONC comments with spaces so indices still line up with the source.
+export function stripJsonComments(text) {
+  let out = ""
+  let inStr = false
+  let inLine = false
+  let inBlock = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    const n = text[i + 1]
+    if (inLine) {
+      out += c === "\n" ? c : " "
+      if (c === "\n") inLine = false
+      continue
+    }
+    if (inBlock) {
+      out += c === "\n" ? "\n" : " "
+      if (c === "*" && n === "/") { out += " "; i++; inBlock = false }
+      continue
+    }
+    if (inStr) {
+      out += c
+      if (c === "\\") { out += text[i + 1] ?? ""; i++ }
+      else if (c === '"') inStr = false
+      continue
+    }
+    if (c === '"') { inStr = true; out += c; continue }
+    if (c === "/" && n === "/") { inLine = true; out += "  "; i++; continue }
+    if (c === "/" && n === "*") { inBlock = true; out += "  "; i++; continue }
+    out += c
+  }
+  return out
+}
+
+// JSONC cannot be re-serialized without losing the user's comments, so insert
+// the entry textually: into an existing instructions array, or as a new
+// top-level key before the root object's closing brace.
+function addInstructionJsonc(raw, entry) {
+  const quoted = JSON.stringify(entry)
+  if (raw.includes(quoted)) return null
+  const stripped = stripJsonComments(raw)
+  const m = /"instructions"\s*:\s*\[/.exec(stripped)
+  if (m) {
+    const open = m.index + m[0].length - 1
+    const close = matchBracket(stripped, open, "[", "]")
+    if (close !== -1) {
+      const empty = stripped.slice(open + 1, close).trim() === ""
+      const payload = empty ? "\n    " + quoted + "\n  " : "\n    " + quoted + ","
+      return raw.slice(0, open + 1) + payload + raw.slice(open + 1)
+    }
+  }
+  const close = stripped.lastIndexOf("}")
+  if (close === -1) return null
+  const head = raw.slice(0, close)
+  const trimmed = head.trimEnd()
+  const comma = trimmed.endsWith("{") || trimmed.endsWith(",") ? "" : ","
+  return trimmed + comma + "\n  \"instructions\": [" + quoted + "]\n" + raw.slice(close)
+}
+
+// Index of the bracket closing the one at `open`, or -1. String-aware so braces
+// inside prompts and paths do not confuse it.
+function matchBracket(text, open, opener, closer) {
+  let depth = 0
+  let inStr = false
+  for (let i = open; i < text.length; i++) {
+    const c = text[i]
+    if (inStr) {
+      if (c === "\\") i++
+      else if (c === '"') inStr = false
+      continue
+    }
+    if (c === '"') inStr = true
+    else if (c === opener) depth++
+    else if (c === closer) {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
 export function injectInstructions() {
   try {
-    const configPath = join(homedir(), ".config", "opencode", "opencode.json")
+    const configPath = resolveConfigPath()
     if (!existsSync(configPath)) return
     const raw = readFileSync(configPath, "utf-8")
+
+    if (configPath.endsWith(".jsonc")) {
+      const next = addInstructionJsonc(raw, MEMORY_FILE)
+      if (next && next !== raw) writeFileSync(configPath, next)
+      return
+    }
+
     const data = JSON.parse(raw)
     if (!data.instructions) data.instructions = []
 

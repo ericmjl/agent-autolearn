@@ -26,7 +26,15 @@ export const AutolearnPlugin = async (ctx) => {
   }
 
   const { client, directory, worktree } = ctx
-  core.ensureStore()
+  // Store bootstrap touches the filesystem; a failure here (read-only home,
+  // bad permissions) must disable the plugin, not crash the host (issue #37).
+  try {
+    core.ensureStore()
+  } catch (err) {
+    core.dbg("SETUP ERROR (v1)", err?.message)
+    console.error("[autolearn] setup error:", err?.message)
+    return {}
+  }
 
   // @spec CM-GUARD-002
   // Keyed by directory: opencode loads the plugin once per directory in a
@@ -59,8 +67,12 @@ export const AutolearnPlugin = async (ctx) => {
   const projectName = () => (directory || worktree || process.cwd()).split("/").pop() || "unknown"
   const reviewCwd = () => directory || worktree || process.cwd()
 
-  core.injectInstructions()
-  core.composeContext()
+  try {
+    core.injectInstructions()
+    core.composeContext()
+  } catch (err) {
+    core.dbg("CONFIG INJECTION FAILED (v1)", err?.message)
+  }
 
   // `config` must be mutable — re-read at every trigger point so live edits
   // to config.yaml take effect without a plugin reload.

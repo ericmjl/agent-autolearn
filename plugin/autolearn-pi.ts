@@ -57,7 +57,15 @@ export default function autolearnPi(pi: ExtensionAPI) {
     return
   }
 
-  core.ensureStore()
+  // Store bootstrap touches the filesystem; a failure here (read-only home,
+  // bad permissions) must disable the plugin, not crash the host (issue #37).
+  try {
+    core.ensureStore()
+  } catch (err) {
+    core.dbg("SETUP ERROR (pi)", err?.message)
+    console.error("[autolearn] setup error:", err?.message)
+    return
+  }
   // `config` must be mutable — re-read at every trigger point so live edits
   // to config.yaml take effect without a reload (same as the v2 shell).
   let config = core.parseConfig()

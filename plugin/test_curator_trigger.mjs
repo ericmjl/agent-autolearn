@@ -30,22 +30,11 @@ process.env.AUTOLEARN_DEBUG = "1"
 const { curatorDue, maybeSpawnCurator, ensureStore, runReviewSubprocess, wrapperCommand, OBS_FILE, WRAPPER_SCRIPT } = await import("./autolearn-core.mjs")
 
 // win32 cannot exec the POSIX wrapper directly (EFTYPE); route it through
-// Git Bash, mirroring the plugin's own spawn routing (ccfb8c6).
-function findGitBash() {
-  const candidates = [
-    process.env.OPENCODE_GIT_BASH_PATH,
-    "C:/Program Files/Git/bin/bash.exe",
-    "C:/Program Files (x86)/Git/bin/bash.exe",
-  ].filter(Boolean)
-  for (const c of candidates) {
-    try { if (existsSync(c)) return c } catch {}
-  }
-  return "bash"
-}
+// Git Bash, using the plugin's own resolution (issue #39) instead of a second
+// copy of the candidate list that drifts from it.
 function spawnWrapper(args, opts) {
-  return process.platform === "win32"
-    ? spawnSync(findGitBash(), [WRAPPER_SCRIPT, ...args], opts)
-    : spawnSync(WRAPPER_SCRIPT, args, opts)
+  const [cmd, ...rest] = wrapperCommand(args)
+  return spawnSync(cmd, rest, opts)
 }
 
 // Create the store (persona dirs, default config, wrapper) up front — the

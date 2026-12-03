@@ -44,16 +44,24 @@ export default {
       return
     }
 
-    core.ensureStore()
-    let config = core.parseConfig()
+    // Store bootstrap touches the filesystem and spawns `uv`; a failure here
+    // (missing runtime, read-only home, malformed config) must disable the
+    // plugin, not crash the host.
+    let config = {}
+    try {
+      core.ensureStore()
+      config = core.parseConfig()
+      core.injectInstructions()
+      core.composeContext()
+      core.syncBackground("pull")
+    } catch (err) {
+      core.dbg("SETUP ERROR (v2)", err?.message)
+      console.error("[autolearn] setup error:", err?.message)
+    }
     const directory = ctx?.location?.directory || ctx?.directory || process.cwd()
     const projectName = () => String(directory).split("/").pop() || "unknown"
 
     core.dbg("PLUGIN LOADED (v2)", { directory, version: ctx?.app?.version })
-
-    core.injectInstructions()
-    core.composeContext()
-    core.syncBackground("pull")
 
     // per-session review state (location-scoped stream)
     const sessions = new Map()

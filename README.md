@@ -12,8 +12,8 @@ Self-improvement engine for coding agents. One enforced methodology, multiple ha
 
 | Harness | Adapter | Installed to | Memory injection | Review subprocess |
 |---------|---------|--------------|------------------|-------------------|
-| OpenCode v1 | `plugin/autolearn.js` | `~/.config/opencode/plugins/` | `instructions` entry in `opencode.json` | `opencode run --agent autolearn-reviewer` |
-| OpenCode v2 (beta) | `plugin/autolearn-v2.js` | `~/.config/opencode/plugins/` | `instructions` entry in `opencode.json` | `opencode2 run` + HTTP session delete |
+| OpenCode v1 | `plugin/autolearn.js` | `~/.config/opencode/plugins/` | `instructions` entry in `opencode.json[c]` | `opencode run --agent autolearn-reviewer` |
+| OpenCode v2 (beta) | `plugin/autolearn-v2.js` | `~/.config/opencode/plugins/` | `instructions` entry in `opencode.json[c]` | `opencode2 run` + HTTP session delete |
 | pi | `plugin/autolearn-pi.ts` | `~/.pi/agent/extensions/` | system-prompt section (diff-patched by pi) | `pi -p --no-session -na` (one-shot, ephemeral) |
 
 All adapters import one shared core (`plugin/autolearn-core.mjs`) that owns the methodology, so behavior is identical everywhere.
@@ -53,7 +53,7 @@ Any supported harness session
 curl -fsSL https://raw.githubusercontent.com/ericmjl/agent-autolearn/main/install.sh | bash
 ```
 
-This copies the adapters, installs the skill, patches your `opencode.json` (OpenCode only), and initializes the store. pi needs no config — the extension is auto-discovered from `~/.pi/agent/extensions/`.
+This copies the adapters, installs the skill, patches your global OpenCode config (`opencode.json`, or `opencode.jsonc` when you keep one), and initializes the store. pi needs no config — the extension is auto-discovered from `~/.pi/agent/extensions/`.
 
 ### Manual install
 
@@ -66,7 +66,7 @@ bash agent-autolearn/install.sh
 
 1. Copies `plugin/autolearn.js` (v1), `plugin/autolearn-v2.js` (v2), and `plugin/autolearn-core.mjs` (shared) to `~/.config/opencode/plugins/`, plus `plugin/autolearn-pi.ts` and the shared core to `~/.pi/agent/extensions/`
 2. Installs the single consolidated `autolearn` skill (reviewer/observer/curator references + both CLIs) to `~/.agents/skills/autolearn/`, replacing the three legacy skill dirs
-3. Patches `~/.config/opencode/opencode.json` to register the v1 plugin under `plugin`, the v2 plugin under `plugins`, the instructions entry, and the reviewer agent
+3. Patches the global OpenCode config (`~/.config/opencode/opencode.json`, or `opencode.jsonc` when present, keeping its comments) to register the v1 plugin under `plugin`, the v2 plugin under `plugins`, the instructions entry, and the reviewer agent
 4. Runs `autolearn.py init`, `retention score`, and `memory compose` to create and bootstrap `~/.autolearn/personas/default/`
 
 ### Verify
@@ -79,9 +79,9 @@ uv run ~/.agents/skills/autolearn/scripts/autolearn.py memory list
 
 In pi, run `/autolearn-review` inside a session to force a review of the current conversation buffer.
 
-### Manual opencode.json config
+### Manual config (opencode.json / opencode.jsonc)
 
-If you prefer to edit `~/.config/opencode/opencode.json` yourself, here is what the installer adds. The `plugin` key is read by v1 (v2 ignores-then-normalizes it); the `plugins` key is native v2 (v1 ignores unknown keys). One file serves both versions:
+If you prefer to edit your global config (`~/.config/opencode/opencode.json` or `opencode.jsonc`) yourself, here is what the installer adds. The `plugin` key is read by v1 (v2 ignores-then-normalizes it); the `plugins` key is native v2 (v1 ignores unknown keys). One file serves both versions:
 
 ```json
 {
